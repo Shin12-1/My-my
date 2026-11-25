@@ -7,11 +7,11 @@ local StarterGui = game:GetService("StarterGui")
 
 ---------------------------------------------------------------- CONFIG
 local Config = {
-    RollDelay   = 0.08, -- seconds between rolls
-    ResultWait  = 1.2,  -- max seconds to wait for the roll result before rolling again
+    RollDelay   = 0.02, -- seconds between rolls (was 0.08)
+    ResultWait  = 0.6,  -- max seconds to wait for the roll result (was 1.2)
     -- Auto Buy: set these once you have the buy remote from Cobalt
     Buy = {
-        Remote = nil,                     -- e.g. RS.Shared.Net.Remotes.Buy
+        Remote = nil,                         -- e.g. RS.Shared.Net.Remotes.Buy
         Args   = function(result) return end, -- return the args to fire for a matched result
     },
 }
@@ -42,13 +42,13 @@ local function notify(text)
 end
 
 ---------------------------------------------------------------- RESULT DETECTION
--- Listens to every RemoteEvent in Shared.Net.Remotes and looks for a rarity / mutation name
-local latest = nil      -- { rarity = "Legendary", mutation = "None", raw = {...} }
+-- Reads remote payloads ONLY while Auto Roll / Auto Buy is running
+local latest = nil
 local resultTick = 0
 
 local function scan(value, found, depth)
     depth = depth or 0
-    if depth > 5 then return end
+    if depth > 4 then return end
     local t = typeof(value)
     if t == "string" then
         local l = value:lower()
@@ -66,6 +66,7 @@ local function hook(remote)
     if not remote:IsA("RemoteEvent") then return end
     local ok, c = pcall(function()
         return remote.OnClientEvent:Connect(function(...)
+            if not (State.autoRoll or State.autoBuy) then return end -- idle = no work
             local found = {}
             scan({ ... }, found)
             if found.rarity then
@@ -179,7 +180,6 @@ Window:BuildHome(features, {
     { Title = "Status", Get = function() return State.status end },
 }, { Tier = "Free" })
 
--- multi-select dropdown, falls back to one toggle per entry if the dropdown call is rejected
 local function normalize(v)
     local set = {}
     if type(v) == "string" then set[v] = true
