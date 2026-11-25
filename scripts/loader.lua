@@ -55,6 +55,7 @@ local Config = {
         { name = "Anime Ashura", path = "scripts/animeashura.lua", ids = { 112575319532871, 10773081884 } },
         { name = "Rod And Reef : Fishing", path = "scripts/rodandreef.lua", ids = { 113515915341334, 9388304346 } },
         { name = "Blue Lock RNG", path = "scripts/bluelock.lua", ids = { 88691256512156, 10771345944 } },        
+        { name = "Auto Roll", path = "scripts/autoroll.lua", ids = { 93036951839201, 10770544343 } },
     },
 }
 
