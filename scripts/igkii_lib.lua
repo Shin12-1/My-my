@@ -1,6 +1,6 @@
 -- IGKII UI Library
 -- UI components, themes, configuration management, and window lifecycle.
--- Config files are grouped by the current experience name.
+-- JSON configs use a stable experience ID. Older configs are read as data only.
 -- Public entry points: Library.Window, SaveConfig, LoadConfig, and DestroyAll.
 local Players            = game:GetService("Players")
 local TweenService       = game:GetService("TweenService")
@@ -10,6 +10,7 @@ local MarketplaceService = game:GetService("MarketplaceService")
 local GuiService         = game:GetService("GuiService")
 local TeleportService    = game:GetService("TeleportService")
 local CoreGui            = game:GetService("CoreGui")
+local HttpService        = game:GetService("HttpService")
 
 local player = Players.LocalPlayer
 while not player do
@@ -19,7 +20,7 @@ end
 
 -- Library initialization
 local Library = {}
-Library.Version = "2.0"
+Library.Version = "2.1"
 Library.Flags = {}
 Library.Windows = {}
 
@@ -171,18 +172,16 @@ local METRICS = {
 
 -- Theme bindings: tracked properties are repainted by SetTheme.
 local tweenInfoCache = {}
-local themeBindings, themeHooks, themeLookup, orphanMarks = {}, {}, {}, {}
+local themeBindings, themeLookup, orphanMarks = {}, {}, {}
 local bindingCount, sweepAt = 0, 4000
 
-local function pruneTable(map, counted)
-    for object in pairs(map) do
+local function sweepBindings()
+    for object in pairs(themeBindings) do
         if object.Parent == nil then
             if orphanMarks[object] then
-                map[object] = nil
+                themeBindings[object] = nil
                 orphanMarks[object] = nil
-                if counted then
-                    bindingCount -= 1
-                end
+                bindingCount -= 1
             else
                 orphanMarks[object] = true
             end
@@ -190,11 +189,6 @@ local function pruneTable(map, counted)
             orphanMarks[object] = nil
         end
     end
-end
-
-local function sweepBindings()
-    pruneTable(themeBindings, true)
-    pruneTable(themeHooks, false)
     sweepAt = math.max(4000, bindingCount * 2)
 end
 
@@ -294,11 +288,6 @@ local function driveTheme(duration)
     end)
 end
 
-local function onTheme(owner, fn)
-    themeHooks[owner] = fn
-    fn()
-end
-
 -- Core helpers
 local function tween(object, props, duration, style, direction, raw)
     duration = (duration or 0.2) * Library.MotionScale
@@ -326,9 +315,8 @@ end
 
 function Library:DestroyAll()
     for _, window in ipairs(table.clone(Library.Windows)) do
-        pcall(function()
-            window:Destroy()
-        end)
+        local ok, err = pcall(window.Destroy, window)
+        if not ok then warn("[igkii] window cleanup failed: " .. tostring(err)) end
     end
 end
 Library.Unload = Library.DestroyAll
@@ -364,6 +352,27 @@ end
 -- Apply the configured corner radius.
 Library.Roundness = 1
 Library._cornerBases = {}
+
+local function forgetStyle(object)
+    if themeBindings[object] then
+        themeBindings[object] = nil
+        bindingCount -= 1
+    end
+    orphanMarks[object] = nil
+    Library._cornerBases[object] = nil
+end
+
+local function forgetTree(object)
+    forgetStyle(object)
+    for _, child in ipairs(object:GetDescendants()) do
+        forgetStyle(child)
+    end
+end
+
+local function destroyUI(object)
+    forgetTree(object)
+    object:Destroy()
+end
 
 local function corner(parent, radius)
     radius = radius or UDim.new(0, 8)
@@ -410,17 +419,19 @@ local function label(props)
     for key, value in pairs(props) do
         defaults[key] = value
     end
-    return create("TextLabel", defaults)
+    return create("TextLabel", defaults) :: TextLabel
 end
 
 local function safeCall(callback, ...)
     if type(callback) ~= "function" then
-        return
+        return true
     end
     local ok, err = pcall(callback, ...)
     if not ok then
         warn("[igkii] callback error: " .. tostring(err))
+        return false, tostring(err)
     end
+    return true
 end
 
 -- Resolve an icon asset, or return nil when unavailable.
@@ -511,7 +522,9 @@ local function flashStroke(strokeObject)
     end
     tween(strokeObject, { Color = Theme.Accent, Transparency = 0.2 }, 0.08)
     task.delay(0.12, function()
-        tween(strokeObject, { Color = Theme.Stroke, Transparency = 0 }, 0.35)
+        if strokeObject.Parent then
+            tween(strokeObject, { Color = Theme.Stroke, Transparency = 0 }, 0.35)
+        end
     end)
 end
 
@@ -564,23 +577,30 @@ local function ripple(button)
         if #ripplePool < 4 then
             table.insert(ripplePool, circle)
         else
-            circle:Destroy()
+            destroyUI(circle)
         end
     end)
 end
 
+local function finite(value)
+    return type(value) == "number" and value > -math.huge and value < math.huge
+end
+
 local function numberFormat(min, max, step)
-    local decimals = 0
-    local text = tostring(step)
-    local dot = text:find("%.")
-    if dot then
-        decimals = #text - dot
+    assert(finite(min) and finite(max) and min <= max, "Slider requires a valid Min and Max")
+    assert(finite(step) and step > 0, "Slider Step must be positive")
+    local function precision(value)
+        local fractional = string.format("%.12f", value):match("%.(%d+)") or ""
+        return #fractional:gsub("0+$", "")
     end
+    local decimals = math.max(precision(min), precision(max), precision(step))
     local pattern = "%." .. decimals .. "f"
     return {
         snap = function(value)
-            value = math.floor(value / step + 0.5) * step
-            return math.clamp(value, min, max)
+            if value <= min then return min end
+            if value >= max then return max end
+            local snapped = min + math.floor((value - min) / step + 0.5) * step
+            return math.clamp(tonumber(string.format(pattern, snapped)) or min, min, max)
         end,
         format = function(value)
             return string.format(pattern, value)
@@ -622,7 +642,11 @@ local lastPingSample = 0
 
 local function readPingMilliseconds()
     local ok, value = pcall(function()
-        return game:GetService("Stats").Network.ServerStatsItem["Data Ping"]:GetValue()
+        local network = game:GetService("Stats"):FindFirstChild("Network")
+        local server = network and network:FindFirstChild("ServerStatsItem")
+        local ping = server and server:FindFirstChild("Data Ping")
+        if ping and ping:IsA("StatsItem") then return ping:GetValue() end
+        return nil
     end)
     value = ok and tonumber(value) or nil
     if not value or value ~= value or value == math.huge or value == -math.huge then
@@ -750,22 +774,35 @@ function Library:SetTheme(name, instant)
     rebuildThemeLookup()
     sweepBindings()
     driveTheme(instant and 0 or 0.3)
-    for owner, fn in pairs(themeHooks) do
-        if owner.Parent then
-            pcall(fn)
-        end
-    end
     return true
 end
 
--- Configs
--- Flag values are saved under igkii/configs/<place name>/.
--- Auto-load and rejoin metadata are scoped to the experience.
-local SAVEABLE = { Toggle = true, Slider = true, Input = true, Dropdown = true, Keybind = true }
-local CONFIG_ROOT = "igkii"
-local GAME_SCOPE = tostring((game.GameId and game.GameId > 0) and game.GameId or game.PlaceId)
+local cachedPlaceInfo
+local function getPlaceInfo()
+    if not cachedPlaceInfo then
+        local ok, info = pcall(function()
+            return MarketplaceService:GetProductInfoAsync(game.PlaceId)
+        end)
+        if ok and type(info) == "table" then
+            cachedPlaceInfo = info
+        end
+    end
+    return cachedPlaceInfo
+end
 
--- Use the place title for folder names; sanitize invalid path characters.
+-- Config storage
+local SAVEABLE = { Toggle = true, Slider = true, Input = true, Dropdown = true, Keybind = true }
+local GAME_SCOPE = tostring((game.GameId and game.GameId > 0) and game.GameId or game.PlaceId)
+local ACCOUNT = tostring(player.UserId)
+local CONFIG_DIR = "igkii/configs/" .. GAME_SCOPE
+local AUTOLOAD_DIR = "igkii/autoload"
+local REJOIN_DIR = "igkii/rejoin"
+local AUTOLOAD_BASE = AUTOLOAD_DIR .. "/" .. GAME_SCOPE
+local REJOIN_BASE = REJOIN_DIR .. "/" .. GAME_SCOPE
+local REJOIN_PATH = REJOIN_BASE .. "-" .. ACCOUNT .. ".json"
+local MAX_BYTES, MAX_FLAGS, MAX_ITEMS = 1024 * 1024, 2048, 4096
+
+-- Reproduce the old directory name only when looking for a legacy file.
 local function safeFolderName(value)
     local name = tostring(value or "")
     name = name:gsub("[%c/\\:*?\"<>|]", " ")
@@ -788,27 +825,25 @@ local function safeFolderName(value)
     return name
 end
 
-local GAME_FOLDER_NAME = safeFolderName(game.Name) or "Current Game"
-do
-    local infoOk, placeInfo = pcall(function()
-        return MarketplaceService:GetProductInfo(game.PlaceId)
-    end)
-    if infoOk and type(placeInfo) == "table" then
-        GAME_FOLDER_NAME = safeFolderName(placeInfo.Name) or GAME_FOLDER_NAME
+local function legacyTitle()
+    local info = getPlaceInfo()
+    local title = safeFolderName(info and info.Name) or safeFolderName(game.Name)
+    -- A numeric title could be a different experience's ID.
+    if title and not title:match("^%d+$") then
+        return title
     end
+    return nil
 end
 
-local CONFIG_DIR = CONFIG_ROOT .. "/configs/" .. GAME_FOLDER_NAME
-local LEGACY_CONFIG_DIR = CONFIG_ROOT .. "/configs/" .. GAME_SCOPE
-local AUTOLOAD_DIR = CONFIG_ROOT .. "/autoload"
-local REJOIN_DIR = CONFIG_ROOT .. "/rejoin"
-local AUTOLOAD_PATH = AUTOLOAD_DIR .. "/" .. GAME_SCOPE .. ".lua"
-local REJOIN_PATH = REJOIN_DIR .. "/" .. GAME_SCOPE .. ".lua"
-
 local function safeName(name)
-    name = tostring(name or ""):gsub("[^%w_%- ]", ""):gsub("^%s+", ""):gsub("%s+$", "")
-    if name == "" then
-        return nil
+    if type(name) ~= "string" or name == "" then
+        return nil, "type a config name first"
+    end
+    local stem = (name:match("^[^.]+") or ""):upper()
+    if #name > 100 or name:find("[^%w_%.%- ]") or name:find("^[%. ]") or name:find("[%. ]$")
+        or stem == "CON" or stem == "PRN" or stem == "AUX" or stem == "NUL"
+        or stem:match("^COM[1-9]$") or stem:match("^LPT[1-9]$") then
+        return nil, "invalid config name; use letters, numbers, spaces, dots, _ or -"
     end
     return name
 end
@@ -837,291 +872,374 @@ local function ensureFolders(directory)
     return true
 end
 
--- Migrate legacy numeric folders by copying files and keeping the originals.
-local legacyConfigMigrationChecked = false
-local function migrateLegacyConfigs()
-    if legacyConfigMigrationChecked then
-        return
+-- Only accept the literal subset written by the old serializer. No Lua evaluation.
+local function decodeLegacy(source: string)
+    local pos, count = 1, 0
+    local function skip()
+        pos = source:find("%S", pos) or #source + 1
     end
-    legacyConfigMigrationChecked = true
-
-    if CONFIG_DIR == LEGACY_CONFIG_DIR
-        or type(isfolder) ~= "function"
-        or type(listfiles) ~= "function"
-        or type(readfile) ~= "function"
-        or type(writefile) ~= "function" then
-        return
+    local function take(token)
+        skip()
+        if source:sub(pos, pos + #token - 1) == token then
+            pos += #token
+            return true
+        end
+        return false
     end
-
-    local legacyCheckOk, legacyExists = pcall(isfolder, LEGACY_CONFIG_DIR)
-    if not (legacyCheckOk and legacyExists) then
-        return
-    end
-
-    local folderOk = ensureFolders(CONFIG_DIR)
-    if not folderOk then
-        return
-    end
-
-    local listOk, files = pcall(listfiles, LEGACY_CONFIG_DIR)
-    if not (listOk and type(files) == "table") then
-        return
-    end
-
-    for _, oldPath in ipairs(files) do
-        oldPath = tostring(oldPath)
-        local fileName = oldPath:match("([^/\\]+%.lua)$")
-        if fileName and fileName:sub(1, 1) ~= "_" then
-            local newPath = CONFIG_DIR .. "/" .. fileName
-            local targetExists = false
-            if type(isfile) == "function" then
-                local targetCheckOk, exists = pcall(isfile, newPath)
-                targetExists = targetCheckOk and exists == true
-            else
-                local targetReadOk = pcall(readfile, newPath)
-                targetExists = targetReadOk
+    local escapes = { n = "\n", t = "\t", r = "\r", ['"'] = '"', ["\\"] = "\\", ["\n"] = "\n" }
+    local function quoted()
+        assert(take('"'))
+        local parts = {}
+        while true do
+            local stop = assert(source:find('["\\]', pos))
+            table.insert(parts, source:sub(pos, stop - 1))
+            pos = stop + 1
+            if source:sub(stop, stop) == '"' then
+                return table.concat(parts)
             end
-
-            if not targetExists then
-                local readOk, contents = pcall(readfile, oldPath)
-                if readOk and type(contents) == "string" then
-                    pcall(writefile, newPath, contents)
+            local byte = source:match("^%d%d?%d?", pos)
+            if byte then
+                table.insert(parts, string.char(assert(tonumber(byte))))
+                pos += #byte
+            else
+                local escaped = source:sub(pos, pos)
+                table.insert(parts, assert(escapes[escaped]))
+                pos += 1
+            end
+        end
+    end
+    local function value(depth)
+        count += 1
+        assert(depth <= 3 and count <= 32768)
+        if take("{") then
+            local result = {}
+            while not take("}") do
+                local key
+                if take("[") then
+                    key = quoted()
+                    assert(take("]") and take("="))
+                else
+                    local field = source:match("^(%a+)%s*=", pos)
+                    if field then
+                        pos += #field
+                        assert(take("="))
+                        key = field
+                    else
+                        key = #result + 1
+                    end
+                end
+                assert(result[key] == nil)
+                result[key] = value(depth + 1)
+                if not take(",") then
+                    assert(take("}"))
+                    break
                 end
             end
+            return result
+        elseif source:sub(pos, pos) == '"' then
+            return quoted()
+        elseif take("true") then
+            return true
+        elseif take("false") then
+            return false
+        elseif take("Enum.KeyCode.") then
+            local key = assert(source:match("^[%w_]+", pos))
+            pos += #key
+            return key
         end
+        local text = assert(source:match("^[%d%+%-%.eE]+", pos))
+        pos += #text
+        local number = tonumber(text)
+        assert(finite(number))
+        return number
     end
+    if take("--") then
+        pos = assert(source:find("\n", pos, true)) + 1
+    end
+    assert(take("return"))
+    local result = value(0)
+    skip()
+    assert(pos > #source)
+    return result
 end
 
--- Serialize a value to Lua source, or return nil when unsupported.
-local function toLua(value)
-    local kind = typeof(value)
-    if kind == "boolean" then
-        return tostring(value)
-    elseif kind == "number" then
-        if value ~= value or value == math.huge or value == -math.huge then
-            return nil
-        end
-        return tostring(value)
-    elseif kind == "string" then
-        return string.format("%q", value)
-    elseif kind == "EnumItem" then
-        return tostring(value)
-    elseif kind == "table" then
-        local parts = {}
-        for _, item in ipairs(value) do
-            local itemKind = typeof(item)
-            if itemKind == "string" then
-                table.insert(parts, string.format("%q", item))
-            elseif itemKind == "number" or itemKind == "boolean" then
-                table.insert(parts, tostring(item))
-            end
-        end
-        return "{ " .. table.concat(parts, ", ") .. " }"
+local function exists(path)
+    if type(isfile) == "function" then
+        local ok, found = pcall(isfile, path)
+        if ok then return found == true end
     end
-    return nil
+    if type(readfile) == "function" then
+        local ok, data = pcall(readfile, path)
+        return ok and type(data) == "string"
+    end
+    return false
 end
 
--- Load a Lua table in a restricted environment.
-local function readLuaTable(path)
-    if type(readfile) ~= "function" or type(loadstring) ~= "function" then
-        return nil, "readfile or loadstring is not available in this executor"
+local function readDocument(path)
+    local ok, source = pcall(readfile, path)
+    if not ok or type(source) ~= "string" then return nil, "could not read " .. path end
+    if #source > MAX_BYTES then return nil, "file exceeds 1 MiB" end
+    local parsed, data
+    if path:sub(-4) == ".lua" then
+        parsed, data = pcall(decodeLegacy, (source:gsub("\r\n", "\n")))
+    else
+        parsed, data = pcall(HttpService.JSONDecode, HttpService, source)
     end
-    local okRead, source = pcall(readfile, path)
-    if not okRead or type(source) ~= "string" then
-        return nil, "the file could not be read"
-    end
-    local chunk = loadstring(source)
-    if not chunk then
-        return nil, "the file has a syntax error"
-    end
-    pcall(setfenv, chunk, { Enum = Enum })
-    local okRun, data = pcall(chunk)
-    if not okRun or type(data) ~= "table" then
-        return nil, "the file is not a valid table"
+    if not parsed or type(data) ~= "table" then
+        return nil, "invalid data in " .. path
     end
     return data
 end
 
-function Library:SaveConfig(name)
-    name = safeName(name)
-    if not name then
-        return false, "type a config name first"
-    end
-    if type(writefile) ~= "function" then
-        return false, "writefile is not available in this executor"
-    end
-    local flags = {}
-    for flag, element in pairs(Library.Flags) do
-        if SAVEABLE[element.Kind] and type(element.Get) == "function" then
-            table.insert(flags, flag)
-        end
-    end
-    table.sort(flags)
-    local lines = { "-- igkii config: " .. name, "return {" }
-    for _, flag in ipairs(flags) do
-        local ok, value = pcall(function()
-            return Library.Flags[flag]:Get()
-        end)
-        local text = ok and toLua(value) or nil
-        if text then
-            table.insert(lines, string.format("    [%q] = %s,", flag, text))
-        end
-    end
-    table.insert(lines, "}")
-    migrateLegacyConfigs()
-    local folderOk, folderError = ensureFolders(CONFIG_DIR)
-    if not folderOk then
-        return false, folderError
-    end
-    return pcall(function()
-        writefile(CONFIG_DIR .. "/" .. name .. ".lua", table.concat(lines, "\n") .. "\n")
-    end)
+local function writeDocument(directory, path, data)
+    if type(writefile) ~= "function" then return false, "file writing is unavailable" end
+    local encoded, text = pcall(HttpService.JSONEncode, HttpService, data)
+    if not encoded then return false, "could not encode config data" end
+    if #text > MAX_BYTES then return false, "file exceeds 1 MiB" end
+    local ready, err = ensureFolders(directory)
+    if not ready then return false, err end
+    local ok, result = pcall(writefile, path, text)
+    if not ok or result == false then return false, "could not write " .. path end
+    return true
 end
 
-function Library:LoadConfig(name)
-    name = safeName(name)
-    if not name then
-        return false, "type a config name first"
+-- Title-only backups have no experience ID. Record which experience imported
+-- each file so another experience with the same title cannot import it again.
+local function availableToGame(title, name)
+    local record = "igkii/imports/" .. title .. "/" .. name .. ".json"
+    if not exists(record) then return true end
+    local owner = readDocument(record)
+    return owner ~= nil and owner.gameId == GAME_SCOPE
+end
+
+local function legacyPath(name)
+    local title = legacyTitle()
+    if title then
+        local path = "igkii/configs/" .. title .. "/" .. name .. ".lua"
+        if exists(path) and availableToGame(title, name) then return path, title end
     end
-    migrateLegacyConfigs()
-    local path = CONFIG_DIR .. "/" .. name .. ".lua"
-    if type(isfile) == "function" and not isfile(path) then
-        return false, "no config named " .. name
-    end
-    local data, err = readLuaTable(path)
-    if not data then
-        return false, err
-    end
-    -- Apply values before toggles so dependent controls see final values.
-    for pass = 1, 2 do
-        for flag, value in pairs(data) do
-            local element = Library.Flags[flag]
-            if element and type(element.Set) == "function" and ((element.Kind == "Toggle") == (pass == 2)) then
-                pcall(function()
-                    element:Set(value)
-                end)
+    local numeric = CONFIG_DIR .. "/" .. name .. ".lua"
+    return exists(numeric) and numeric or nil
+end
+
+local function scalar(value)
+    return type(value) == "boolean" or finite(value) or (type(value) == "string" and #value <= 65536)
+end
+
+local function validFlags(data)
+    if type(data) ~= "table" then return false end
+    local count = 0
+    for flag, value in pairs(data) do
+        count += 1
+        if count > MAX_FLAGS or type(flag) ~= "string" or #flag == 0 or #flag > 256 then return false end
+        if type(value) == "table" then
+            if #value > MAX_ITEMS then return false end
+            local items = 0
+            for key, item in pairs(value) do
+                if type(key) ~= "number" or key < 1 or key > #value or key % 1 ~= 0 or not scalar(item) then
+                    return false
+                end
+                items += 1
             end
+            if items ~= #value then return false end
+        elseif not scalar(value) then
+            return false
         end
     end
     return true
 end
 
+local function validValue(element, value)
+    if element.Kind == "Toggle" then return type(value) == "boolean" end
+    if element.Kind == "Slider" then return finite(value) end
+    if element.Kind == "Keybind" then
+        if type(value) ~= "string" then return false end
+        local ok, key = pcall(function() return Enum.KeyCode[value] end)
+        return ok and typeof(key) == "EnumItem" and key.EnumType == Enum.KeyCode
+    end
+    if element._validate then return element._validate(value) end
+    return true
+end
+
+function Library:SaveConfig(name)
+    local valid, err = safeName(name)
+    if not valid then return false, err end
+    local flags = {}
+    for flag, element in pairs(self.Flags) do
+        if SAVEABLE[element.Kind] and not element._destroyed and type(element.Get) == "function" then
+            local ok, value = pcall(element.Get, element)
+            if not ok then return false, "could not read " .. tostring(flag) end
+            if typeof(value) == "EnumItem" and element.Kind == "Keybind" then value = value.Name end
+            if value ~= nil and not validValue(element, value) then
+                return false, "invalid value for " .. tostring(flag)
+            end
+            flags[flag] = value
+        end
+    end
+    if not validFlags(flags) then return false, "unsupported config values or limits exceeded" end
+    return writeDocument(CONFIG_DIR, CONFIG_DIR .. "/" .. name .. ".json", { version = 1, flags = flags })
+end
+
+function Library:LoadConfig(name)
+    local valid, err = safeName(name)
+    if not valid then return false, err end
+    if type(readfile) ~= "function" then return false, "file reading is unavailable" end
+    local base = CONFIG_DIR .. "/" .. name
+    local path = base .. ".json"
+    local legacy = not exists(path)
+    local importedTitle
+    if legacy then
+        if exists(base .. ".deleted") then return false, "no config named " .. name end
+        path, importedTitle = legacyPath(name)
+        if not path then return false, "no config named " .. name end
+    end
+    local data, readError = readDocument(path)
+    if not data then return false, readError end
+    if not legacy then
+        if data.version ~= 1 then return false, "unsupported config version" end
+        data = data.flags
+    end
+    if not validFlags(data) then return false, "invalid config values or limits exceeded" end
+
+    -- Validate everything before firing callbacks. Ignore flags belonging to absent controls.
+    local order, targets = { {}, {} }, {}
+    for flag, value in pairs(data) do
+        local element = self.Flags[flag]
+        if element and not element._destroyed and SAVEABLE[element.Kind] and type(element.Set) == "function" then
+            if not validValue(element, value) then return false, "invalid value for " .. flag end
+            targets[flag] = element
+            table.insert(order[element.Kind == "Toggle" and 2 or 1], flag)
+        end
+    end
+    local failed = {}
+    for _, pass in ipairs(order) do
+        table.sort(pass)
+        for _, flag in ipairs(pass) do
+            local element = self.Flags[flag]
+            if element == targets[flag] and not element._destroyed then
+                local ok, result = pcall(element.Set, element, data[flag])
+                if not ok or result == false then table.insert(failed, flag) end
+            else
+                table.insert(failed, flag)
+            end
+        end
+    end
+    if #failed > 0 then return false, "could not apply: " .. table.concat(failed, ", ") end
+    if legacy and type(writefile) == "function" and not exists(base .. ".json") then
+        local saved, reason = writeDocument(CONFIG_DIR, base .. ".json", { version = 1, flags = data })
+        if saved and importedTitle then
+            local dir = "igkii/imports/" .. importedTitle
+            saved, reason = writeDocument(dir, dir .. "/" .. name .. ".json", { gameId = GAME_SCOPE })
+        end
+        if not saved then warn("[igkii] legacy config loaded; import incomplete: " .. tostring(reason)) end
+    end
+    return true
+end
+
 function Library:ListConfigs()
-    migrateLegacyConfigs()
-    local names, seen = {}, {}
-    if type(listfiles) ~= "function" then
-        return names
-    end
-    local folderOk, exists = pcall(isfolder, CONFIG_DIR)
-    if folderOk and not exists then
-        return names
-    end
-    local ok, files = pcall(listfiles, CONFIG_DIR)
-    if ok and type(files) == "table" then
+    local names, current, legacy, deleted = {}, {}, {}, {}
+    if type(listfiles) ~= "function" then return names end
+    local function scan(directory, title)
+        local ok, files = pcall(listfiles, directory)
+        if not ok or type(files) ~= "table" then return end
         for _, path in ipairs(files) do
-            path = tostring(path)
-            local name = path:match("([^/\\]+)%.lua$")
-            if name and name:sub(1, 1) ~= "_" and not seen[name] then
-                local fileOk, isConfig = true, true
-                if type(isfile) == "function" then
-                    fileOk, isConfig = pcall(isfile, path)
-                end
-                if fileOk and isConfig then
-                    seen[name] = true
-                    table.insert(names, name)
+            local name, ext = tostring(path):match("([^/\\]+)%.(%a+)$")
+            if safeName(name) and name:sub(1, 1) ~= "_" and exists(path) then
+                if ext == "lua" and (not title or availableToGame(title, name)) then
+                    legacy[name] = true
+                elseif directory == CONFIG_DIR then
+                    if ext == "json" then current[name] = true end
+                    if ext == "deleted" then deleted[name] = true end
                 end
             end
         end
     end
+    scan(CONFIG_DIR)
+    local title = legacyTitle()
+    if title then scan("igkii/configs/" .. title, title) end
+    for name in pairs(legacy) do
+        if not deleted[name] then current[name] = true end
+    end
+    for name in pairs(current) do table.insert(names, name) end
     table.sort(names)
     return names
 end
 
-function Library:DeleteConfig(name)
-    name = safeName(name)
-    if not name then
-        return false, "type a config name first"
-    end
-    if type(delfile) ~= "function" then
-        return false, "delfile is not available in this executor"
-    end
-    migrateLegacyConfigs()
-    local path = CONFIG_DIR .. "/" .. name .. ".lua"
-    if type(isfile) == "function" and not isfile(path) then
-        return false, "no config named " .. name
-    end
-    return pcall(delfile, path)
-end
-
 local function readAutoLoad()
-    local data = { accounts = {} }
-    if type(isfile) == "function" and isfile(AUTOLOAD_PATH) then
-        local result = readLuaTable(AUTOLOAD_PATH)
-        if result then
-            if type(result.all) == "string" then
-                data.all = result.all
-            end
-            if type(result.accounts) == "table" then
-                for id, config in pairs(result.accounts) do
-                    if type(config) == "string" then
-                        data.accounts[tostring(id)] = config
-                    end
-                end
-            end
+    local path = AUTOLOAD_BASE .. ".json"
+    if not exists(path) then path = AUTOLOAD_BASE .. ".lua" end
+    if not exists(path) then return { accounts = {} } end
+    local data, err = readDocument(path)
+    if not data then return nil, err end
+    if type(data.accounts) ~= "table" or (data.all ~= nil and not safeName(data.all)) then
+        return nil, "invalid auto-load settings"
+    end
+    for id, config in pairs(data.accounts) do
+        if type(id) ~= "string" or not id:match("^%-?%d+$") or not safeName(config) then
+            return nil, "invalid account auto-load settings"
         end
     end
-    return data
+    return { all = data.all, accounts = data.accounts }
 end
 
-local function writeAutoLoad(data)
-    if type(writefile) ~= "function" then
-        return false, "writefile is not available in this executor"
+function Library:DeleteConfig(name)
+    local valid, err = safeName(name)
+    if not valid then return false, err end
+    local base = CONFIG_DIR .. "/" .. name
+    local json = exists(base .. ".json")
+    local legacy = not exists(base .. ".deleted") and legacyPath(name)
+    if not json and not legacy then return false, "no config named " .. name end
+    if json and type(delfile) ~= "function" then return false, "file deletion is unavailable" end
+    if legacy then
+        local marked, reason = writeDocument(CONFIG_DIR, base .. ".deleted", { deleted = true })
+        if not marked then return false, reason end
     end
-    local lines = { "-- igkii auto load: the config that loads by itself", "return {" }
-    if data.all then
-        table.insert(lines, string.format("    all = %q,", data.all))
+    if json then
+        local ok, result = pcall(delfile, base .. ".json")
+        if not ok or result == false then return false, "could not delete " .. name end
     end
-    table.insert(lines, "    accounts = {")
-    local ids = {}
-    for id in pairs(data.accounts) do
-        table.insert(ids, id)
+
+    -- The file is shared across accounts. Keep every unrelated preference intact.
+    local data, readError = readAutoLoad()
+    if not data then return true, readError end
+    local changed = data.all == name
+    if changed then data.all = nil end
+    for id, choice in pairs(data.accounts) do
+        if choice == name then
+            data.accounts[id] = nil
+            changed = true
+        end
     end
-    table.sort(ids)
-    for _, id in ipairs(ids) do
-        table.insert(lines, string.format("        [%q] = %q,", id, data.accounts[id]))
+    if changed then
+        local ok, reason = writeDocument(AUTOLOAD_DIR, AUTOLOAD_BASE .. ".json", data)
+        if not ok then return true, reason end
     end
-    table.insert(lines, "    },")
-    table.insert(lines, "}")
-    local folderOk, folderError = ensureFolders(AUTOLOAD_DIR)
-    if not folderOk then
-        return false, folderError
-    end
-    return pcall(function()
-        writefile(AUTOLOAD_PATH, table.concat(lines, "\n") .. "\n")
-    end)
+    return true
 end
 
--- Scope is "account" or "all"; a nil name disables auto-load.
-function Library:SetAutoLoad(name, scope)
+-- Move between scopes in one write so a failed update cannot erase the old choice.
+function Library:SetAutoLoad(name, scope, previousScope)
     if name ~= nil then
-        name = safeName(name)
-        if not name then
-            return false, "type a config name first"
-        end
+        local valid, err = safeName(name)
+        if not valid then return false, err end
     end
-    local data = readAutoLoad()
+    local data, err = readAutoLoad()
+    if not data then return false, err end
+    if previousScope == "account" then data.accounts[ACCOUNT] = nil end
+    if previousScope == "all" then data.all = nil end
     if scope == "all" then
         data.all = name
     else
-        data.accounts[tostring(player.UserId)] = name
+        data.accounts[ACCOUNT] = name
     end
-    return writeAutoLoad(data)
+    return writeDocument(AUTOLOAD_DIR, AUTOLOAD_BASE .. ".json", data)
 end
 
 -- Resolve the selected config and its scope.
 function Library:GetAutoLoad()
-    local data = readAutoLoad()
-    local own = data.accounts[tostring(player.UserId)]
+    local data, err = readAutoLoad()
+    if not data then return nil, nil, err end
+    local own = data.accounts[ACCOUNT]
     if own then
         return own, "account"
     end
@@ -1133,38 +1251,32 @@ end
 
 -- Queue a one-time config load for the next window start or rejoin.
 function Library:SetRejoinConfig(name)
-    name = safeName(name)
-    if not name then
-        return false, "type a config name first"
-    end
-    if type(writefile) ~= "function" then
-        return false, "writefile is not available in this executor"
-    end
-    local folderOk, folderError = ensureFolders(REJOIN_DIR)
-    if not folderOk then
-        return false, folderError
-    end
-    return pcall(function()
-        writefile(REJOIN_PATH, string.format("return {\n    config = %q,\n    account = %q,\n}\n", name, tostring(player.UserId)))
-    end)
+    local valid, err = safeName(name)
+    if not valid then return false, err end
+    return writeDocument(REJOIN_DIR, REJOIN_PATH, { config = name, account = ACCOUNT })
 end
 
 function Library:RunAutoLoad()
-    if type(isfile) == "function" and isfile(REJOIN_PATH) then
-        local data = readLuaTable(REJOIN_PATH)
-        if type(delfile) == "function" then
-            pcall(delfile, REJOIN_PATH)
-        end
-        if data and type(data.config) == "string" and (data.account == nil or data.account == tostring(player.UserId)) then
-            local okRejoin, errRejoin = Library:LoadConfig(data.config)
+    local path = exists(REJOIN_PATH) and REJOIN_PATH or REJOIN_BASE .. ".lua"
+    if exists(path) then
+        local data, readError = readDocument(path)
+        if not data then return false, readError end
+        if data.account == ACCOUNT then
+            local okRejoin, errRejoin = self:LoadConfig(data.config)
+            if okRejoin then
+                local deleted, result = pcall(delfile, path)
+                if not deleted or result == false then
+                    warn("[igkii] could not clear the one-time config")
+                end
+            end
             return okRejoin, okRejoin and data.config or errRejoin, "rejoin"
         end
     end
-    local name, scope = Library:GetAutoLoad()
+    local name, scope, readError = Library:GetAutoLoad()
     if not name then
-        return false
+        return false, readError
     end
-    local ok, err = Library:LoadConfig(name)
+    local ok, err = self:LoadConfig(name)
     return ok, ok and name or err, scope
 end
 
@@ -1230,7 +1342,7 @@ local function card(tab, className, height)
         props.AutoButtonColor = false
         props.Text = ""
     end
-    local frame = create(className, props)
+    local frame = create(className, props) :: GuiObject
     frame:SetAttribute("NoDrag", true)
     corner(frame, UDim.new(0, 10))
     local frameStroke = stroke(frame, Theme.Stroke, compact and 1 or 0.26)
@@ -1295,28 +1407,100 @@ local function reserveRight(title, descLabel, width)
     end
 end
 
+local function removeItem(list, item)
+    local index = table.find(list, item)
+    if index then table.remove(list, index) end
+end
+
+-- Library.Flags exposes the newest live owner for compatibility. Window configs
+-- use the window's own registry, including when several windows reuse a flag.
+local flagOwners = {}
+local pendingIntro = {}
+
+local function registerFlag(window, flag, element)
+    local owners = flagOwners[flag] or {}
+    flagOwners[flag] = owners
+    local record = { window = window, element = element }
+    table.insert(owners, record)
+    window.Flags[flag] = element
+    Library.Flags[flag] = element
+    return function()
+        removeItem(owners, record)
+        if window.Flags[flag] == element then
+            window.Flags[flag] = nil
+            for index = #owners, 1, -1 do
+                if owners[index].window == window then
+                    window.Flags[flag] = owners[index].element
+                    break
+                end
+            end
+        end
+        if Library.Flags[flag] == element then
+            Library.Flags[flag] = owners[#owners] and owners[#owners].element or nil
+        end
+        if #owners == 0 then flagOwners[flag] = nil end
+    end
+end
+
 local function finishElement(tab, opts, element, frame, kind)
+    local window = tab.Window
+    local releaseFlag, entry
     element.Frame = frame
     element.Kind = kind
-    function element:SetVisible(value)
-        frame.Visible = value == true
-    end
-    function element:Destroy()
-        frame:Destroy()
-    end
-    if opts.Flag then
-        Library.Flags[opts.Flag] = element
-    end
+    window._elements[element] = true
     table.insert(tab._items, element)
-    local window = tab.Window
+    if opts.Flag then
+        releaseFlag = registerFlag(window, opts.Flag, element)
+    end
+    if element.Set then
+        local set = element.Set
+        function element:Set(...)
+            if self._destroyed then return false, "control was destroyed" end
+            return set(self, ...)
+        end
+    end
+    function element:SetVisible(value)
+        if self._destroyed then return end
+        pendingIntro[frame] = nil
+        frame.Visible = value == true
+        if not frame.Visible then
+            if self.Open and self.SetOpen then self:SetOpen(false) end
+            if self._cancelCapture then self._cancelCapture() end
+        end
+    end
+    local function release()
+        if element._destroyed then return end
+        element._destroyed = true
+        pendingIntro[frame] = nil
+        window._elements[element] = nil
+        if releaseFlag then
+            releaseFlag()
+            releaseFlag = nil
+        end
+        if entry then removeItem(window._searchIndex, entry) end
+        removeItem(tab._items, element)
+        if element.Open and element.SetOpen then element:SetOpen(false) end
+        if element._cleanup then element._cleanup() end
+    end
+    frame.Destroying:Connect(function()
+        if element._destroyed then return end
+        forgetTree(frame)
+        release()
+    end)
+    function element:Destroy()
+        if self._destroyed then return end
+        release()
+        destroyUI(frame)
+    end
     if opts.Name and kind ~= "Section" and kind ~= "Label" and window._searchIndex then
-        table.insert(window._searchIndex, {
+        entry = {
             Name = opts.Name,
             Desc = opts.Desc,
             Tab = rootTab(tab),
             Frame = frame,
             Group = tab._groupbox and tab.Name or nil,
-        })
+        }
+        table.insert(window._searchIndex, entry)
     end
     if opts.Visible == false then
         frame.Visible = false
@@ -1622,6 +1806,7 @@ function Tab:Toggle(opts)
         if animate then
             tween(knob, { Size = UDim2.fromOffset(knobSize + 4, knobSize - 2) }, 0.08)
             task.delay(0.08, function()
+                if self_._destroyed then return end
                 tween(knob, { Size = UDim2.fromOffset(knobSize, knobSize) }, 0.2, Enum.EasingStyle.Back)
             end)
         end
@@ -1631,7 +1816,7 @@ function Tab:Toggle(opts)
     function self_:Set(value, silent)
         value = value == true
         if value == self_.Value then
-            return
+            return true
         end
         self_.Value = value
         render(true)
@@ -1639,8 +1824,9 @@ function Tab:Toggle(opts)
             flashStroke(buttonStroke)
         end
         if not silent then
-            safeCall(opts.Callback, value)
+            return safeCall(opts.Callback, value)
         end
+        return true
     end
 
     function self_:Get()
@@ -1718,7 +1904,7 @@ function Tab:Slider(opts)
         ClearTextOnFocus = false,
         Visible = false,
         Parent = valueChip,
-    })
+    }) :: TextBox
     create("UISizeConstraint", { MinSize = Vector2.new(14, 0), Parent = valueBox })
     local suffixLabel = label({
         Size = UDim2.new(0, 0, 1, 0),
@@ -1740,6 +1926,7 @@ function Tab:Slider(opts)
     })
     local editing = false
     local function fitChip(instant)
+        if not frame.Parent then return end
         local width
         if editing then
             width = 9 + valueBox.AbsoluteSize.X / self.Window.Scale.Scale + suffixLabel.TextBounds.X + 9
@@ -1813,7 +2000,8 @@ function Tab:Slider(opts)
         Parent = frame,
     })
 
-    local self_: any = { Value = math.clamp(opts.Default or min, min, max) }
+    local initial = tonumber(opts.Default)
+    local self_: any = { Value = finite(initial) and initial or min }
     local dragging = false
     chipButton.MouseEnter:Connect(function()
         tween(chipStroke, { Color = Theme.StrokeHover }, 0.12)
@@ -1882,7 +2070,7 @@ function Tab:Slider(opts)
         local overshoot = (target >= previousFrac and 1 or -1) * (5 / width)
         moveTo(math.clamp(target + overshoot, 0, 1), 0.22, Enum.EasingStyle.Quint)
         task.delay(0.22, function()
-            if not dragging then
+            if not dragging and not self_._destroyed then
                 moveTo(fraction(), 0.18, Enum.EasingStyle.Quint)
             end
         end)
@@ -1893,15 +2081,18 @@ function Tab:Slider(opts)
         tween(knob, { Size = UDim2.fromOffset(14, 12) }, 0.08)
         tween(knobGlow, { Size = UDim2.fromOffset(32, 32), ImageTransparency = 0.78 }, 0.12)
         task.delay(0.1, function()
+            if self_._destroyed then return end
             tween(knob, { Size = UDim2.fromOffset(12, 12) }, 0.25, Enum.EasingStyle.Quint)
             tween(knobGlow, { Size = UDim2.fromOffset(28, 28), ImageTransparency = 0.85 }, 0.25)
         end)
     end
 
     function self_:Set(value, silent)
-        value = snap(tonumber(value) or min)
+        value = tonumber(value)
+        if not finite(value) then return false, "expected a finite number" end
+        value = snap(value)
         if value == self_.Value then
-            return
+            return true
         end
         local previousFrac = fraction()
         self_.Value = value
@@ -1913,8 +2104,9 @@ function Tab:Slider(opts)
             flashStroke(frameStroke)
         end
         if not silent then
-            safeCall(opts.Callback, value)
+            return safeCall(opts.Callback, value)
         end
+        return true
     end
 
     function self_:Get()
@@ -1935,12 +2127,12 @@ function Tab:Slider(opts)
         end
     end)
 
-    self.Window:_listen("Changed", function(input)
+    local stopChanged = self.Window:_listen("Changed", function(input)
         if dragging and isMove(input) then
             updateFromX(pointerPosition().X)
         end
     end)
-    self.Window:_listen("Ended", function(input)
+    local stopEnded = self.Window:_listen("Ended", function(input)
         if dragging and isPress(input) then
             dragging = false
             tween(knob, { Size = UDim2.fromOffset(12, 12) }, 0.2)
@@ -1949,6 +2141,11 @@ function Tab:Slider(opts)
         end
     end)
 
+    self_._cleanup = function()
+        dragging = false
+        stopChanged()
+        stopEnded()
+    end
     self_.Value = snap(self_.Value)
     render(0)
     task.defer(fitChip, true)
@@ -1995,6 +2192,7 @@ function Tab:Input(opts)
     local lastText = box.Text
     local focused = false
     local function fitBox(instant)
+        if not frame.Parent then return end
         local width
         if compact then
             width = rowControlWidth(frame, self.Window) * 0.75
@@ -2029,7 +2227,7 @@ function Tab:Input(opts)
         fitBox(false)
         if opts.Numeric then
             local number = tonumber(box.Text)
-            if not number then
+            if not finite(number) then
                 box.Text = lastText
                 return
             end
@@ -2042,10 +2240,24 @@ function Tab:Input(opts)
     end)
 
     return finishElement(self, opts, {
-        Set = function(_, newValue)
+        _validate = function(value)
+            if opts.Numeric then return finite(value) end
+            return type(value) == "string"
+        end,
+        Set = function(_, newValue, silent)
+            if opts.Numeric then
+                newValue = tonumber(newValue)
+                if not finite(newValue) then return false, "expected a finite number" end
+            else
+                newValue = tostring(newValue)
+            end
+            local changed = lastText ~= tostring(newValue)
             box.Text = tostring(newValue)
             lastText = box.Text
+            if not changed then return true end
             flashStroke(frameStroke)
+            if not silent then return safeCall(opts.Callback, newValue, false) end
+            return true
         end,
         Get = function()
             if opts.Numeric then
@@ -2144,6 +2356,7 @@ function Tab:Dropdown(opts)
     })
 
     local function fitChip()
+        if not frame.Parent then return end
         local width = math.clamp(math.floor(frame.AbsoluteSize.X / window.Scale.Scale * 0.46), 110, 200)
         chip.Size = UDim2.fromOffset(width, metrics.Chip + 2)
         reserveRight(titleLabel, descLabel, width + 24)
@@ -2153,13 +2366,22 @@ function Tab:Dropdown(opts)
 
     local self_: any = { Value = multi and pickedList() or current, Open = false }
     local popupClose: any = nil
+    self_._validate = function(value)
+        if not multi then return table.find(options, value) ~= nil end
+        if type(value) ~= "table" then return false end
+        for _, item in ipairs(value) do
+            if not table.find(options, item) then return false end
+        end
+        return true
+    end
 
     local function setValue(value, silent)
         self_.Value = value
         valueLabel.Text = (value == nil or value == "") and emptyText or tostring(value)
         if not silent then
-            safeCall(opts.Callback, value)
+            return safeCall(opts.Callback, value)
         end
+        return true
     end
 
     local function refreshMulti()
@@ -2178,21 +2400,21 @@ function Tab:Dropdown(opts)
         end
         refreshMulti()
         if not silent then
-            safeCall(opts.Callback, self_.Value)
+            return safeCall(opts.Callback, self_.Value)
         end
+        return true
     end
 
     function self_:Set(value, silent)
         if multi then
-            setMulti(value, silent)
             flashStroke(frameStroke)
-            return
+            return setMulti(value, silent)
         end
         if value == self_.Value then
-            return
+            return true
         end
-        setValue(value, silent)
         flashStroke(frameStroke)
+        return setValue(value, silent)
     end
     function self_:Get()
         if multi then
@@ -2481,7 +2703,7 @@ function Tab:Dropdown(opts)
             arrow.TextColor3 = Theme.Muted
             chipStroke.Color = Theme.Stroke
             if overlay and overlay.Parent then
-                overlay:Destroy()
+                destroyUI(overlay)
             end
         end
         popupClose = closePopup
@@ -2524,8 +2746,8 @@ local function keyName(keyCode)
 end
 
 function Tab:Keybind(opts)
-    local frame, frameStroke
-    opts, frame, frameStroke = beginElement(self, opts, "TextButton", 110, "Keybind")
+    local frame
+    opts, frame = beginElement(self, opts, "TextButton", 110, "Keybind")
     local window = self.Window
     local metrics = metricsOf(self)
     local key = opts.Default
@@ -2556,25 +2778,34 @@ function Tab:Keybind(opts)
     })
 
     local self_: any = { Value = key }
-    local listening, connection = false, nil
+    local listening = false
     local function stop()
+        if not listening then return end
         listening = false
-        if connection then
-            connection:Disconnect()
-            connection = nil
+        window._keyCapture = nil
+        window._stopCapture = nil
+        if not self_._destroyed and not window._destroyed then
+            tween(chipStroke, { Color = Theme.Stroke }, 0.2)
+            text_.Text = keyName(self_.Value)
         end
-        tween(chipStroke, { Color = Theme.Stroke }, 0.2)
-        text_.Text = keyName(self_.Value)
     end
+    self_._cancelCapture = stop
+    self_._cleanup = stop
     function self_:Set(value, silent)
         if type(value) == "string" then
-            value = Enum.KeyCode[value]
+            local ok, parsed = pcall(function() return Enum.KeyCode[value] end)
+            if not ok or not parsed then return false, "invalid key name" end
+            value = parsed
+        end
+        if value ~= nil and (typeof(value) ~= "EnumItem" or value.EnumType ~= Enum.KeyCode) then
+            return false, "expected a key code"
         end
         self_.Value = value
         text_.Text = keyName(value)
         if not silent then
-            safeCall(opts.OnChanged or opts.Callback, value)
+            return safeCall(opts.OnChanged or opts.Callback, value)
         end
+        return true
     end
     function self_:Get()
         return self_.Value
@@ -2584,20 +2815,23 @@ function Tab:Keybind(opts)
             stop()
             return
         end
+        if window._stopCapture then window._stopCapture() end
         listening = true
         text_.Text = "..."
         tween(chipStroke, { Color = Theme.Accent }, 0.12)
-        connection = UserInputService.InputBegan:Connect(function(input)
+        window._stopCapture = stop
+        window._keyCapture = function(input)
             if input.UserInputType ~= Enum.UserInputType.Keyboard then
-                return
+                return false
             end
             window._consumedKey = input.KeyCode
             window._consumedAt = os.clock()
+            stop()
             if input.KeyCode ~= Enum.KeyCode.Escape then
                 self_:Set(input.KeyCode)
             end
-            stop()
-        end)
+            return true
+        end
     end)
     return finishElement(self, opts, self_, frame, "Keybind")
 end
@@ -2640,7 +2874,7 @@ function Tab:_columns()
         BackgroundTransparency = 1,
         LayoutOrder = 100000,
         Parent = self.List,
-    })
+    }) :: Frame
     local layout = create("UIListLayout", {
         FillDirection = Enum.FillDirection.Horizontal,
         SortOrder = Enum.SortOrder.LayoutOrder,
@@ -2871,6 +3105,9 @@ end
 -- Window
 local Window = {}
 Window.__index = Window
+Window.SaveConfig = Library.SaveConfig
+Window.LoadConfig = Library.LoadConfig
+Window.RunAutoLoad = Library.RunAutoLoad
 
 local function fadeSlideIn(group)
     group.GroupTransparency = 1
@@ -2880,11 +3117,13 @@ local function fadeSlideIn(group)
 end
 
 local function popIn(object, delay)
+    if not object.Visible or Library.MotionScale <= 0 then return end
+    pendingIntro[object] = true
     object.Visible = false
-    task.delay(delay, function()
-        if not object.Parent then
-            return
-        end
+    task.delay(delay * Library.MotionScale, function()
+        if not pendingIntro[object] then return end
+        pendingIntro[object] = nil
+        if not object.Parent then return end
         local scaleObject = create("UIScale", { Scale = 0.94, Parent = object })
         object.Visible = true
         tween(scaleObject, { Scale = 1 }, 0.4, Enum.EasingStyle.Back)
@@ -2910,10 +3149,14 @@ function Window:_syncRenderConnection()
 end
 
 function Window:_listen(kind, handler)
-    table.insert(self._inputListeners[kind], handler)
+    local handlers = self._inputListeners[kind]
+    table.insert(handlers, handler)
     -- Sample performance only while the dashboard is visible.
     if kind == "Render" then
         self:_syncRenderConnection()
+    end
+    return function()
+        removeItem(handlers, handler)
     end
 end
 
@@ -2994,7 +3237,7 @@ function Window:_attachTooltip(frame, text)
         hoverId += 1
         local id = hoverId
         task.delay(0.5, function()
-            if id ~= hoverId or self._destroyed or not self.Open then
+            if id ~= hoverId or self._destroyed or not self.Open or not frame.Parent then
                 return
             end
             self:_hideTooltip()
@@ -3036,7 +3279,7 @@ end
 
 function Window:_hideTooltip()
     if self._tooltip then
-        self._tooltip:Destroy()
+        destroyUI(self._tooltip)
         self._tooltip = nil
     end
 end
@@ -3045,6 +3288,8 @@ function Library.Window(opts)
     opts = opts or {}
     local self = setmetatable({
         Tabs = {},
+        Flags = {},
+        _elements = {},
         CurrentTab = nil,
         Open = true,
         Minimized = false,
@@ -3061,6 +3306,8 @@ function Library.Window(opts)
 
     local function dispatch(kind)
         return function(...)
+            if self._destroyed then return end
+            if kind == "Began" and self._keyCapture and self._keyCapture(...) then return end
             for _, handler in ipairs(self._inputListeners[kind]) do
                 handler(...)
             end
@@ -3076,8 +3323,14 @@ function Library.Window(opts)
         ResetOnSpawn = false,
         DisplayOrder = 999,
         ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
-    })
+    }) :: ScreenGui
     self.Gui = gui
+    table.insert(self._connections, gui.Destroying:Connect(function()
+        if not self._destroyed then
+            self._guiDestroying = true
+            self:Destroy()
+        end
+    end))
 
     local root = create("Frame", {
         Name = "Window",
@@ -3380,7 +3633,7 @@ function Library.Window(opts)
         local loaded, detail
         if self._autoLoad then
             local okAuto, autoLoaded, autoDetail = pcall(function()
-                return Library:RunAutoLoad()
+                return self:RunAutoLoad()
             end)
             if okAuto then
                 loaded, detail = autoLoaded, autoDetail
@@ -3388,6 +3641,7 @@ function Library.Window(opts)
                 warn("[igkii] auto load failed: " .. tostring(autoLoaded))
             end
         end
+        if self._destroyed then return end
         local okIntro, introError = pcall(function()
             self:PlayIntro()
         end)
@@ -3397,6 +3651,8 @@ function Library.Window(opts)
         end
         if loaded then
             self:Notify({ Title = "Config loaded", Content = tostring(detail) .. " was loaded automatically", Type = "Success", Duration = 3 })
+        elseif detail then
+            self:Notify({ Title = "Auto load failed", Content = tostring(detail), Type = "Error", Duration = 4 })
         end
     end)
     return self
@@ -3549,10 +3805,9 @@ function Window:_buildProfile(sidebar)
         Parent = cardFrame,
     })
     task.spawn(function()
-        local ok, info = pcall(function()
-            return MarketplaceService:GetProductInfo(game.PlaceId)
-        end)
-        self:_setGameTitle(ok and info and info.Name)
+        local info = getPlaceInfo()
+        if self._destroyed then return end
+        self:_setGameTitle(info and info.Name)
         gameLabel.Text = self._gameTitle
     end)
     cardFrame.MouseEnter:Connect(function()
@@ -3626,7 +3881,7 @@ function Window:_buildSearch(content)
         TextTruncate = Enum.TextTruncate.AtEnd,
         ClearTextOnFocus = false,
         Parent = holder,
-    })
+    }) :: TextBox
     holder.MouseEnter:Connect(function()
         if not box:IsFocused() then
             tween(holderStroke, { Color = Theme.StrokeHover, Transparency = 0.05 }, 0.15)
@@ -3700,7 +3955,7 @@ function Window:_buildSearch(content)
             corner(flash)
             tween(flash, { BackgroundTransparency = 1 }, 0.9)
             task.delay(0.95, function()
-                flash:Destroy()
+                destroyUI(flash)
             end)
         end)
     end
@@ -3708,7 +3963,7 @@ function Window:_buildSearch(content)
         local query = string.lower(box.Text)
         for _, child in ipairs(list:GetChildren()) do
             if child:IsA("TextButton") then
-                child:Destroy()
+                destroyUI(child)
             end
         end
         if query == "" then
@@ -3718,7 +3973,7 @@ function Window:_buildSearch(content)
         local shown = 0
         for _, entry in ipairs(self._searchIndex) do
             local hay = string.lower(entry.Name .. " " .. (entry.Desc or "") .. " " .. entry.Tab.Name)
-            if string.find(hay, query, 1, true) and entry.Frame.Parent then
+            if string.find(hay, query, 1, true) and entry.Frame.Parent and entry.Frame.Visible then
                 shown += 1
                 if shown > 8 then
                     break
@@ -3946,7 +4201,7 @@ function Window:Tab(opts)
     table.insert(self.Tabs, tab)
     if #self.Tabs == 1 then
         task.defer(function()
-            if not self.CurrentTab then
+            if not self._destroyed and not self.CurrentTab then
                 self:SelectTab(tab)
             end
         end)
@@ -3975,9 +4230,10 @@ function Window:_settleIn()
 end
 
 function Window:SelectTab(tab)
-    if self.CurrentTab == tab then
+    if self._destroyed or self.CurrentTab == tab then
         return
     end
+    if self._stopCapture then self._stopCapture() end
     local previous = self.CurrentTab
     if self._resetSearch then
         self._resetSearch()
@@ -4004,7 +4260,7 @@ function Window:SelectTab(tab)
         outLayer.Visible = true
         tween(outLayer, { GroupTransparency = 1, Position = UDim2.fromOffset(0, -6) }, 0.2, Enum.EasingStyle.Quint)
         task.delay(0.18, function()
-            if self._transitionGeneration == generation then
+            if not self._destroyed and self._transitionGeneration == generation then
                 self:_settleOut()
             end
         end)
@@ -4026,7 +4282,7 @@ function Window:SelectTab(tab)
     self._inPage = page
     fadeSlideIn(self._inLayer)
     task.delay(0.32, function()
-        if self._transitionGeneration == generation then
+        if not self._destroyed and self._transitionGeneration == generation then
             self:_settleIn()
         end
     end)
@@ -4034,6 +4290,7 @@ end
 
 -- Notifications
 function Window:Notify(opts)
+    if self._destroyed then return nil end
     opts = normalize(opts)
     opts.Content = opts.Content or opts.Text
     local duration = opts.Duration or 4
@@ -4152,7 +4409,7 @@ function Window:Notify(opts)
 
     local dismissed = false
     local function dismiss()
-        if dismissed then
+        if dismissed or self._destroyed then
             return
         end
         dismissed = true
@@ -4167,10 +4424,11 @@ function Window:Notify(opts)
         tween(toastStroke, { Transparency = 1 }, 0.15)
         tween(shadow, { ImageTransparency = 1 }, 0.2)
         task.delay(0.22, function()
+            if not outer.Parent then return end
             outer.ClipsDescendants = true
             tween(outer, { Size = UDim2.new(1, 0, 0, -4) }, 0.22, Enum.EasingStyle.Quint)
             task.delay(0.24, function()
-                outer:Destroy()
+                if outer.Parent then destroyUI(outer) end
             end)
         end)
     end
@@ -4292,7 +4550,7 @@ function Window:Dialog(opts)
             tween(entry[1], { [entry[2]] = 1 }, 0.12)
         end
         task.delay(0.2, function()
-            overlay:Destroy()
+            if overlay.Parent then destroyUI(overlay) end
         end)
     end
 
@@ -4393,6 +4651,7 @@ function Window:Toggle(open)
         return
     end
     self.Open = open == true
+    if not self.Open and self._stopCapture then self._stopCapture() end
     self._hideToken = (self._hideToken or 0) + 1
     self:_hideTooltip()
     local root = self.Root
@@ -4699,7 +4958,7 @@ function Window:PlayIntro()
     end
     self.Indicator.Visible = false
     task.delay(0.15 + #self.Tabs * 0.05, function()
-        if self.CurrentTab then
+        if not self._destroyed and self.CurrentTab then
             self:_placeIndicator(self.CurrentTab)
         end
     end)
@@ -4741,24 +5000,43 @@ function Window:Destroy()
         return
     end
     self._destroyed = true
+    if self._stopCapture then self._stopCapture() end
     for index = #self._destroyHooks, 1, -1 do
         safeCall(self._destroyHooks[index])
     end
     table.clear(self._destroyHooks)
     self:_syncRenderConnection()
+    for element in pairs(self._elements) do
+        element:Destroy()
+    end
+    for _, handlers in pairs(self._inputListeners) do table.clear(handlers) end
+    table.clear(self._searchIndex)
+    table.clear(self._toasts)
     for _, connection in ipairs(self._connections) do
         pcall(function()
             connection:Disconnect()
         end)
     end
-    pcall(function()
-        self.Gui:Destroy()
-    end)
+    table.clear(self._connections)
+    if self._guiDestroying then
+        forgetTree(self.Gui)
+    else
+        destroyUI(self.Gui)
+    end
     for index, window in ipairs(Library.Windows) do
         if window == self then
             table.remove(Library.Windows, index)
             break
         end
+    end
+    if #Library.Windows == 0 then
+        if themeDriver then
+            themeDriver:Disconnect()
+            themeDriver = nil
+            shownTheme = table.clone(Theme)
+        end
+        for _, circle in ipairs(ripplePool) do destroyUI(circle) end
+        table.clear(ripplePool)
     end
 end
 
@@ -5009,10 +5287,11 @@ local function copyText(text)
 end
 
 local function fetchServers(order)
-    local HttpService = game:GetService("HttpService")
     local ok, result = pcall(function()
         local url = ("https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=%s&limit=100"):format(game.PlaceId, order)
-        return HttpService:JSONDecode(game:HttpGet(url))
+        -- HttpGet is a host extension and may be unavailable on a standard client.
+        local client = game :: DataModel & { HttpGet: (DataModel, string) -> string }
+        return HttpService:JSONDecode(client:HttpGet(url))
     end)
     if ok and type(result) == "table" and type(result.data) == "table" then
         return result.data
@@ -5202,7 +5481,7 @@ function Window:BuildHome(features, figures, info)
         BackgroundTransparency = 1,
         LayoutOrder = tab:_nextOrder(),
         Parent = list,
-    })
+    }) :: Frame
     local splitLayout = create("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder, Padding = UDim.new(0, 12), Parent = split })
     local function column(order)
         local frame = create("Frame", {
@@ -5247,12 +5526,11 @@ function Window:BuildHome(features, figures, info)
     })
     local owner
     task.spawn(function()
-        local ok, info = pcall(function()
-            return MarketplaceService:GetProductInfo(game.PlaceId)
-        end)
-        self:_setGameTitle(ok and info and info.Name)
+        local info = getPlaceInfo()
+        if self._destroyed then return end
+        self:_setGameTitle(info and info.Name)
         gameName.Text = self._gameTitle
-        owner = ok and info and type(info.Creator) == "table" and info.Creator.Name or nil
+        owner = info and type(info.Creator) == "table" and info.Creator.Name or nil
     end)
     local actions = create("Frame", {
         Size = UDim2.new(1, 0, 0, 0),
@@ -5368,7 +5646,7 @@ function Window:BuildHome(features, figures, info)
     task.spawn(function()
         while not self._destroyed do
             task.wait(1)
-            if self.Open and self.Root.Visible and self.CurrentTab == tab then
+            if not self._destroyed and self.Open and self.Root.Visible and self.CurrentTab == tab then
                 refresh()
             end
         end
@@ -5404,11 +5682,32 @@ function Library.MiscFeatures(getMisc)
     return list
 end
 
+-- Callbacks capture these tables before all controls and saved values exist.
+type ValueControl<T> = {
+    Get: (self: ValueControl<T>) -> T,
+    Set: (self: ValueControl<T>, value: T, silent: boolean?) -> (boolean?, string?),
+}
+
+type GraphicsSnapshot = {
+    quality: Enum.QualityLevel?,
+    Decoration: boolean?,
+    WaterWaveSize: number?,
+    WaterWaveSpeed: number?,
+    WaterReflectance: number?,
+}
+
+type MiscSnapshot = {
+    health: { humanoid: Humanoid, max: number }?,
+    walkSpeed: number?,
+    platformStand: boolean?,
+    humanoidName: string?,
+    lowGraphics: GraphicsSnapshot?,
+    fpsCap: number?,
+}
+
 function Window:_buildMisc(opts)
     opts = opts or {}
     local Workspace = game:GetService("Workspace")
-    local StarterGui = game:GetService("StarterGui")
-    local VirtualUser = game:GetService("VirtualUser")
     local ProximityPromptService = game:GetService("ProximityPromptService")
     local window = self
 
@@ -5419,12 +5718,12 @@ function Window:_buildMisc(opts)
         Desc = "Works in every game",
     })
 
-    local active = {}
-    local saved = {}
+    local active: { [string]: boolean } = {}
+    local saved: MiscSnapshot = {}
     local bags = {}
     local appliers = {}
-    local toggles = {}
-    local controls = {}
+    local toggles: { [string]: ValueControl<boolean> } = {}
+    local controls: { [string]: ValueControl<string | number> } = {}
     local weakKeys = { __mode = "k" }
 
     -- Track each feature resource for centralized cleanup.
@@ -6094,7 +6393,7 @@ function Window:_buildMisc(opts)
         local terrain = Workspace:FindFirstChildOfClass("Terrain")
         if active.LowGraphics then
             if not saved.lowGraphics then
-                local original = {}
+                local original: GraphicsSnapshot = {}
                 pcall(function()
                     original.quality = settings().Rendering.QualityLevel
                 end)
@@ -6230,7 +6529,8 @@ function Window:_buildMisc(opts)
         local GuiService = service("GuiService")
         local TeleportService = service("TeleportService")
         local env = (getgenv and getgenv()) or _G
-        local queue = queue_on_teleport or queueonteleport or (syn and syn.queue_on_teleport)
+        local synApi = env.syn
+        local queue = queue_on_teleport or queueonteleport or (type(synApi) == "table" and synApi.queue_on_teleport)
 
         local running = false
         local function rejoin()
@@ -6239,16 +6539,19 @@ function Window:_buildMisc(opts)
             end
             running = true
             task.spawn(function()
+                if window._destroyed or not active.AutoRejoin then return end
                 if not Library:GetAutoLoad() then
-                    local okSave = Library:SaveConfig("_rejoin")
+                    local snapshot = "_rejoin_" .. tostring(player.UserId)
+                    local okSave = window:SaveConfig(snapshot)
                     if okSave then
-                        Library:SetRejoinConfig("_rejoin")
+                        Library:SetRejoinConfig(snapshot)
                     end
                 end
                 if type(queue) == "function" and type(env.IGKII_LOADER) == "string" then
                     pcall(queue, env.IGKII_LOADER)
                 end
                 for attempt = 1, 6 do
+                    if window._destroyed or not active.AutoRejoin then return end
                     pcall(function()
                         if attempt == 1 then
                             TeleportService:TeleportToPlaceInstance(game.PlaceId, game.JobId, player)
@@ -6529,7 +6832,7 @@ end
 function Window:_buildConfigBox(box, opts)
     opts = opts or {}
     local window = self
-    local controls = {}
+    local controls: { [string]: ValueControl<string | boolean | nil> } = {}
 
     local function trimmed(value)
         local text = tostring(value or ""):gsub("^%s+", ""):gsub("%s+$", "")
@@ -6580,6 +6883,9 @@ function Window:_buildConfigBox(box, opts)
         Options = configNames,
         Default = configNames[1],
         EmptyText = "",
+        Callback = function()
+            controls.ConfigName:Set("", true)
+        end,
     })
     box:Button({
         Name = "Save Config",
@@ -6589,10 +6895,15 @@ function Window:_buildConfigBox(box, opts)
                 report(false, "Save", "Type a config name first")
                 return
             end
-            local ok, err = Library:SaveConfig(name)
+            if name:sub(1, 1) == "_" then
+                report(false, "Save", "Names starting with _ are reserved")
+                return
+            end
+            local ok, err = window:SaveConfig(name)
             refreshConfigs()
             if ok and table.find(configNames, name) then
                 controls.ConfigList:Set(name, true)
+                controls.ConfigName:Set("", true)
             end
             report(ok, "Config saved", ok and ("Saved as " .. name) or err)
         end,
@@ -6605,81 +6916,96 @@ function Window:_buildConfigBox(box, opts)
                 report(false, "Load", "Pick a saved config first")
                 return
             end
-            local ok, err = Library:LoadConfig(name)
+            local ok, err = window:LoadConfig(name)
             report(ok, "Config loaded", ok and ("Loaded " .. name) or err)
         end,
     })
+    local SCOPE_ACCOUNT, SCOPE_ALL = "This account only", "All accounts"
+    local lastScope = "account"
+    local lastName
+    local function chosenScope()
+        return controls.AutoScope:Get() == SCOPE_ALL and "all" or "account"
+    end
+    local function syncAutoLoad()
+        local name, scope, err = Library:GetAutoLoad()
+        if not err then
+            lastName = name
+            lastScope = scope or chosenScope()
+        end
+        if lastName and table.find(configNames, lastName) then
+            controls.ConfigList:Set(lastName, true)
+        end
+        controls.AutoScope:Set(lastScope == "all" and SCOPE_ALL or SCOPE_ACCOUNT, true)
+        controls.AutoLoad:Set(lastName ~= nil, true)
+        return lastName, err
+    end
     box:Button({
         Name = "Delete Config",
         Callback = function()
-            local name = nameToUse()
+            local name = pickedName()
             if not name then
                 report(false, "Delete", "Pick a saved config first")
                 return
             end
-            local ok, err = Library:DeleteConfig(name)
-            refreshConfigs()
-            if ok and pickedName() == name then
-                controls.ConfigList:Set(configNames[1] or "", true)
-            end
-            report(ok, "Config deleted", ok and ("Deleted " .. name) or err)
+            window:Confirm({
+                Title = "Delete config?",
+                Content = 'Delete "' .. name .. '" and clear auto-load selections that use it for this experience?',
+                ConfirmText = "Delete",
+                Callback = function()
+                    local ok, err = Library:DeleteConfig(name)
+                    if not ok then
+                        report(false, "Delete", err)
+                        return
+                    end
+                    refreshConfigs()
+                    controls.ConfigList:Set(configNames[1] or "", true)
+                    if typedName() == name then controls.ConfigName:Set("", true) end
+                    syncAutoLoad()
+                    if err then
+                        window:Notify({ Title = "Config deleted", Content = "Check auto load: " .. err, Type = "Warning" })
+                    else
+                        report(true, "Config deleted", "Deleted " .. name)
+                    end
+                end,
+            })
         end,
     })
-
-    local SCOPE_ACCOUNT, SCOPE_ALL = "This account only", "All accounts"
-    local startName, startScope = Library:GetAutoLoad()
-    local lastScope = startScope or "account"
-    local function chosenScope()
-        return controls.AutoScope:Get() == SCOPE_ALL and "all" or "account"
+    local function updateAutoLoad(enabled)
+        local name = enabled and nameToUse() or nil
+        if enabled and (not name or not table.find(configNames, name)) then
+            syncAutoLoad()
+            report(false, "Auto load", "Pick a saved config first")
+            return
+        end
+        local ok, err = Library:SetAutoLoad(name, enabled and chosenScope() or lastScope, lastScope)
+        local actual, syncError = syncAutoLoad()
+        if not ok or syncError then
+            report(false, "Auto load", err or syncError)
+        elseif actual then
+            local scope = lastScope == "all" and SCOPE_ALL or SCOPE_ACCOUNT
+            report(true, enabled and "Auto load on" or "Using shared auto load", actual .. " · " .. scope)
+        else
+            report(true, "Auto load off", "No config will load automatically")
+        end
     end
     controls.AutoScope = box:Dropdown({
         Name = "Auto Load For",
         Options = { SCOPE_ACCOUNT, SCOPE_ALL },
         Default = SCOPE_ACCOUNT,
-        Callback = function(value)
-            local scope = value == SCOPE_ALL and "all" or "account"
+        Callback = function()
             if controls.AutoLoad:Get() then
-                local name = nameToUse()
-                if name then
-                    Library:SetAutoLoad(nil, lastScope)
-                    Library:SetAutoLoad(name, scope)
-                end
+                updateAutoLoad(true)
+            else
+                lastScope = chosenScope()
             end
-            lastScope = scope
         end,
     })
     controls.AutoLoad = box:Toggle({
         Name = "Auto Load",
         Desc = "Loads the config when the script starts",
-        Callback = function(value)
-            if value then
-                local name = nameToUse()
-                if not name then
-                    report(false, "Auto load", "Pick a saved config first")
-                    controls.AutoLoad:Set(false, true)
-                    return
-                end
-                if not table.find(configNames, name) then
-                    report(false, "Auto load", "Save the config first")
-                    controls.AutoLoad:Set(false, true)
-                    return
-                end
-                local ok, err = Library:SetAutoLoad(name, chosenScope())
-                lastScope = chosenScope()
-                report(ok, "Auto load on", ok and (name .. " · " .. (lastScope == "all" and SCOPE_ALL or SCOPE_ACCOUNT)) or err)
-            else
-                Library:SetAutoLoad(nil, lastScope)
-                report(true, "Auto load off", "Nothing loads by itself now")
-            end
-        end,
+        Callback = updateAutoLoad,
     })
-    if startName then
-        if table.find(configNames, startName) then
-            controls.ConfigList:Set(startName, true)
-        end
-        controls.AutoScope:Set(startScope == "all" and SCOPE_ALL or SCOPE_ACCOUNT, true)
-        controls.AutoLoad:Set(true, true)
-    end
+    syncAutoLoad()
     if opts.AutoLoad ~= false then
         self._autoLoad = true
     end
@@ -6688,38 +7014,6 @@ function Window:_buildConfigBox(box, opts)
 end
 
 -- Settings tab: interface, script, and config controls.
-function Window:_startAntiAfk()
-    if self._antiAfk then
-        return
-    end
-    self._antiAfk = true
-    local VirtualUser = game:GetService("VirtualUser")
-    -- Disable supported idle handlers.
-    local silenced = {}
-    if type(getconnections) == "function" then
-        pcall(function()
-            for _, connection in ipairs(getconnections(player.Idled)) do
-                if connection.Disable then
-                    connection:Disable()
-                    table.insert(silenced, connection)
-                end
-            end
-        end)
-    end
-    local idle = player.Idled:Connect(function()
-        VirtualUser:CaptureController()
-        VirtualUser:ClickButton2(Vector2.new())
-    end)
-    self:OnDestroy(function()
-        idle:Disconnect()
-        for _, connection in ipairs(silenced) do
-            pcall(function()
-                connection:Enable()
-            end)
-        end
-    end)
-end
-
 function Window:_buildSettings(opts)
     opts = opts or {}
     local window = self
@@ -6771,7 +7065,7 @@ function Window:_buildSettings(opts)
     })
 
     local scriptBox = tab:Groupbox({ Name = "Script", Side = "Right" })
-    scriptBox:Label({ Text = "Anti AFK is always on. Press the menu key to hide or show the window." })
+    scriptBox:Label({ Text = "Press the menu key to minimize or restore the window." })
     scriptBox:Button({
         Name = "Unload",
         Style = "Primary",
@@ -6787,8 +7081,6 @@ function Window:_buildSettings(opts)
             })
         end,
     })
-    self:_startAntiAfk()
-
     local configBox = tab:Groupbox({ Name = "Config", Side = "Right" })
     self:_buildConfigBox(configBox, opts)
     return tab
