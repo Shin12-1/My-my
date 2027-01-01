@@ -193,7 +193,7 @@ local function sweepBindings()
 end
 
 local function colorKey(color)
-    return math.floor(color.R * 255 + 0.5) .. "," .. math.floor(color.G * 255 + 0.5) .. "," .. math.floor(color.B * 255 + 0.5)
+    return math.round(color.R * 255) * 65536 + math.round(color.G * 255) * 256 + math.round(color.B * 255)
 end
 
 local function rebuildThemeLookup()
@@ -230,16 +230,16 @@ end
 local shownTheme = table.clone(Theme)
 local themeDriver = nil
 
+local function paintObject(object, bound, colors)
+    for property, name in pairs(bound) do
+        local color = colors[name]
+        if color then object[property] = color end
+    end
+end
+
 local function paintBindings(colors)
     for object, bound in pairs(themeBindings) do
-        pcall(function()
-            for property, name in pairs(bound) do
-                local color = colors[name]
-                if color then
-                    object[property] = color
-                end
-            end
-        end)
+        pcall(paintObject, object, bound, colors)
     end
 end
 
@@ -458,10 +458,6 @@ local function isPress(input)
     return input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch
 end
 
-local function isMove(input)
-    return input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch
-end
-
 local function usingTouch()
     return UserInputService:GetLastInputType() == Enum.UserInputType.Touch
 end
@@ -491,7 +487,10 @@ local function calibratePointer(object)
     pointerShift = bestShift
 end
 
-local function pointerPosition()
+local function pointerPosition(input)
+    if input and input.UserInputType == Enum.UserInputType.Touch then
+        return Vector2.new(input.Position.X, input.Position.Y) + pointerShift
+    end
     return UserInputService:GetMouseLocation() + pointerShift
 end
 
@@ -633,13 +632,6 @@ function Library._healthColor(value, good, bad, lowerIsBetter)
     return value >= good and Theme.Success or value >= bad and Theme.Warning or Theme.Error
 end
 
--- One sampler feeds every FPS and ping display.
-local performanceMetrics = { FPS = 0, PingMs = nil }
-local performanceConsumers = 0
-local performanceConnection
-local performanceFrames, performanceElapsed = 0, 0
-local lastPingSample = 0
-
 local function readPingMilliseconds()
     local ok, value = pcall(function()
         local network = game:GetService("Stats"):FindFirstChild("Network")
@@ -649,63 +641,13 @@ local function readPingMilliseconds()
         return nil
     end)
     value = ok and tonumber(value) or nil
-    if not value or value ~= value or value == math.huge or value == -math.huge then
+    if not finite(value) then
         local fallbackOk, fallback = pcall(function()
             return player:GetNetworkPing() * 1000
         end)
         value = fallbackOk and tonumber(fallback) or nil
     end
-    if not value or value ~= value or value == math.huge or value == -math.huge then
-        return nil
-    end
-    return math.max(0, math.floor(value + 0.5))
-end
-
-local function startPerformanceSampler()
-    if performanceConnection then
-        return
-    end
-    performanceFrames, performanceElapsed = 0, 0
-    lastPingSample = 0
-    performanceConnection = RunService.RenderStepped:Connect(function(dt)
-        performanceFrames += 1
-        performanceElapsed += math.max(tonumber(dt) or 0, 0)
-
-        if performanceElapsed >= 0.5 then
-            performanceMetrics.FPS = math.floor(performanceFrames / performanceElapsed + 0.5)
-            performanceFrames, performanceElapsed = 0, 0
-        end
-
-        local now = os.clock()
-        if now - lastPingSample >= 0.5 then
-            performanceMetrics.PingMs = readPingMilliseconds()
-            lastPingSample = now
-        end
-    end)
-    performanceMetrics.PingMs = readPingMilliseconds()
-end
-
-local function acquirePerformanceMetrics()
-    performanceConsumers += 1
-    startPerformanceSampler()
-    local released = false
-    return function()
-        if released then
-            return
-        end
-        released = true
-        performanceConsumers = math.max(0, performanceConsumers - 1)
-        if performanceConsumers == 0 and performanceConnection then
-            performanceConnection:Disconnect()
-            performanceConnection = nil
-            performanceFrames, performanceElapsed = 0, 0
-            lastPingSample = 0
-        end
-    end
-end
-
-local function getPerformanceMetrics()
-    return performanceMetrics.FPS, performanceMetrics.PingMs
+    return finite(value) and math.max(0, math.floor(value + 0.5)) or nil
 end
 
 local function mountParent()
@@ -1480,7 +1422,7 @@ local function finishElement(tab, opts, element, frame, kind)
         if entry then removeItem(window._searchIndex, entry) end
         removeItem(tab._items, element)
         if element.Open and element.SetOpen then element:SetOpen(false) end
-        if element._cleanup then element._cleanup() end
+        if element._cancelCapture then element._cancelCapture() end
     end
     frame.Destroying:Connect(function()
         if element._destroyed then return end
@@ -1924,7 +1866,7 @@ function Tab:Slider(opts)
         ZIndex = 2,
         Parent = valueChip,
     })
-    local editing = false
+    local editing, dragging = false, false
     local function fitChip(instant)
         if not frame.Parent then return end
         local width
@@ -1943,7 +1885,7 @@ function Tab:Slider(opts)
     end
     valueLabel:GetPropertyChangedSignal("TextBounds"):Connect(function()
         if not editing then
-            fitChip(false)
+            fitChip(dragging)
         end
     end)
     valueBox:GetPropertyChangedSignal("AbsoluteSize"):Connect(function()
@@ -1968,25 +1910,26 @@ function Tab:Slider(opts)
     })
     corner(fill, UDim.new(1, 0))
 
+    -- Anchoring both decorations to the fill keeps them aligned as it resizes.
     local knobGlow = create("ImageLabel", {
         AnchorPoint = Vector2.new(0.5, 0.5),
-        Position = UDim2.new(0, 0, 0.5, 0),
+        Position = UDim2.fromScale(1, 0.5),
         Size = UDim2.fromOffset(28, 28),
         BackgroundTransparency = 1,
         Image = Assets.Glow,
         ImageColor3 = Theme.Accent,
         ImageTransparency = 0.85,
         ZIndex = 2,
-        Parent = track,
+        Parent = fill,
     })
     local knob = create("Frame", {
         AnchorPoint = Vector2.new(0.5, 0.5),
-        Position = UDim2.new(0, 0, 0.5, 0),
+        Position = UDim2.fromScale(1, 0.5),
         Size = UDim2.fromOffset(13, 13),
         BackgroundColor3 = Theme.Accent,
         BorderSizePixel = 0,
         ZIndex = 3,
-        Parent = track,
+        Parent = fill,
     })
     corner(knob, UDim.new(1, 0))
 
@@ -2002,7 +1945,6 @@ function Tab:Slider(opts)
 
     local initial = tonumber(opts.Default)
     local self_: any = { Value = finite(initial) and initial or min }
-    local dragging = false
     chipButton.MouseEnter:Connect(function()
         tween(chipStroke, { Color = Theme.StrokeHover }, 0.12)
     end)
@@ -2052,26 +1994,29 @@ function Tab:Slider(opts)
         return (max - min) == 0 and 0 or (self_.Value - min) / (max - min)
     end
 
-    local function moveTo(frac, duration, style)
-        style = style or Enum.EasingStyle.Linear
-        tween(fill, { Size = UDim2.new(frac, 0, 1, 0) }, duration, style)
-        tween(knob, { Position = UDim2.new(frac, 0, 0.5, 0) }, duration, style)
-        tween(knobGlow, { Position = UDim2.new(frac, 0, 0.5, 0) }, duration, style)
+    local fillTween
+    local function render()
+        if fillTween then
+            fillTween:Cancel()
+            fillTween = nil
+        end
+        fill.Size = UDim2.new(fraction(), 0, 1, 0)
+        valueLabel.Text = numbers.format(self_.Value) .. suffix
     end
 
-    local function render(duration, style)
-        moveTo(fraction(), duration, style)
-        valueLabel.Text = numbers.format(self_.Value) .. suffix
+    local function moveTo(frac, duration)
+        fillTween = tween(fill, { Size = UDim2.new(frac, 0, 1, 0) }, duration, Enum.EasingStyle.Quint)
     end
 
     local function settleTo(previousFrac)
         local target = fraction()
         local width = math.max(track.AbsoluteSize.X, 1)
         local overshoot = (target >= previousFrac and 1 or -1) * (5 / width)
-        moveTo(math.clamp(target + overshoot, 0, 1), 0.22, Enum.EasingStyle.Quint)
+        moveTo(math.clamp(target + overshoot, 0, 1), 0.22)
+        local current = fillTween
         task.delay(0.22, function()
-            if not dragging and not self_._destroyed then
-                moveTo(fraction(), 0.18, Enum.EasingStyle.Quint)
+            if fillTween == current and not dragging and not self_._destroyed then
+                moveTo(fraction(), 0.18)
             end
         end)
         valueLabel.Text = numbers.format(self_.Value) .. suffix
@@ -2081,7 +2026,7 @@ function Tab:Slider(opts)
         tween(knob, { Size = UDim2.fromOffset(14, 12) }, 0.08)
         tween(knobGlow, { Size = UDim2.fromOffset(32, 32), ImageTransparency = 0.78 }, 0.12)
         task.delay(0.1, function()
-            if self_._destroyed then return end
+            if self_._destroyed or dragging then return end
             tween(knob, { Size = UDim2.fromOffset(12, 12) }, 0.25, Enum.EasingStyle.Quint)
             tween(knobGlow, { Size = UDim2.fromOffset(28, 28), ImageTransparency = 0.85 }, 0.25)
         end)
@@ -2096,8 +2041,8 @@ function Tab:Slider(opts)
         end
         local previousFrac = fraction()
         self_.Value = value
-        if dragging then
-            render(0.05)
+        if dragging or Library.MotionScale <= 0 then
+            render()
         else
             settleTo(previousFrac)
             bounceKnob()
@@ -2113,41 +2058,33 @@ function Tab:Slider(opts)
         return self_.Value
     end
 
-    local function updateFromX(x)
-        local frac = math.clamp((x - track.AbsolutePosition.X) / math.max(track.AbsoluteSize.X, 1), 0, 1)
+    local function dragTo(point)
+        local frac = math.clamp((point.X - track.AbsolutePosition.X) / math.max(track.AbsoluteSize.X, 1), 0, 1)
         self_:Set(min + (max - min) * frac)
     end
 
-    hit.InputBegan:Connect(function(input)
-        if isPress(input) then
-            dragging = true
-            tween(knob, { Size = UDim2.fromOffset(16, 16) }, 0.15, Enum.EasingStyle.Back)
-            tween(knobGlow, { Size = UDim2.fromOffset(44, 44), ImageTransparency = 0.7 }, 0.15)
-            updateFromX(pointerPosition().X)
-        end
-    end)
-
-    local stopChanged = self.Window:_listen("Changed", function(input)
-        if dragging and isMove(input) then
-            updateFromX(pointerPosition().X)
-        end
-    end)
-    local stopEnded = self.Window:_listen("Ended", function(input)
-        if dragging and isPress(input) then
-            dragging = false
-            tween(knob, { Size = UDim2.fromOffset(12, 12) }, 0.2)
-            tween(knobGlow, { Size = UDim2.fromOffset(28, 28), ImageTransparency = 0.85 }, 0.2)
-            safeCall(opts.OnRelease, self_.Value)
-        end
-    end)
-
-    self_._cleanup = function()
+    local function endDrag(released)
         dragging = false
-        stopChanged()
-        stopEnded()
+        self_._cancelCapture = nil
+        if self_._destroyed or self.Window._destroyed then return end
+        tween(knob, { Size = UDim2.fromOffset(12, 12) }, 0.2)
+        tween(knobGlow, { Size = UDim2.fromOffset(28, 28), ImageTransparency = 0.85 }, 0.2)
+        if released then safeCall(opts.OnRelease, self_.Value) end
     end
+
+    hit.InputBegan:Connect(function(input)
+        local stop = self.Window:_startDrag(input, dragTo, endDrag)
+        if not stop then return end
+        self_._cancelCapture = stop
+        dragging = true
+        if fillTween then render() end
+        tween(knob, { Size = UDim2.fromOffset(16, 16) }, 0.15, Enum.EasingStyle.Back)
+        tween(knobGlow, { Size = UDim2.fromOffset(44, 44), ImageTransparency = 0.7 }, 0.15)
+        dragTo(pointerPosition(input))
+    end)
+
     self_.Value = snap(self_.Value)
-    render(0)
+    render()
     task.defer(fitChip, true)
     local handle = finishElement(self, opts, self_, frame, "Slider")
     safeCall(opts.OnInit, self_.Value)
@@ -2790,7 +2727,6 @@ function Tab:Keybind(opts)
         end
     end
     self_._cancelCapture = stop
-    self_._cleanup = stop
     function self_:Set(value, silent)
         if type(value) == "string" then
             local ok, parsed = pcall(function() return Enum.KeyCode[value] end)
@@ -2824,8 +2760,6 @@ function Tab:Keybind(opts)
             if input.UserInputType ~= Enum.UserInputType.Keyboard then
                 return false
             end
-            window._consumedKey = input.KeyCode
-            window._consumedAt = os.clock()
             stop()
             if input.KeyCode ~= Enum.KeyCode.Escape then
                 self_:Set(input.KeyCode)
@@ -3051,6 +2985,7 @@ function Tab:Groupbox(opts)
         local duration = instant and 0 or 0.32
         if value then
             for _, element in ipairs(group._items) do
+                if element._cancelCapture then element._cancelCapture() end
                 if element.Open and type(element.SetOpen) == "function" then
                     element:SetOpen(false)
                 end
@@ -3133,31 +3068,100 @@ local function popIn(object, delay)
     end)
 end
 
-function Window:_syncRenderConnection()
-    local active = not self._destroyed and self.Open and not self.Minimized
-        and self.Root and self.Root.Visible and self.Home and self.CurrentTab == self.Home
-    if active and not self._renderConnection then
-        self._renderConnection = RunService.RenderStepped:Connect(function(...)
-            for _, listener in ipairs(self._inputListeners.Render) do
-                listener(...)
-            end
-        end)
-    elseif not active and self._renderConnection then
-        self._renderConnection:Disconnect()
-        self._renderConnection = nil
+-- Visible Home tabs share one timer. Frame deltas give average FPS without
+-- installing a per-frame callback or polling while another tab is selected.
+local visibleHomes = {}
+local homeTimer, lastFrame, lastSample
+local homeFps, homePing, homePlayers
+
+local function frameNumber()
+    local ok, frame = pcall(function() return RunService.FrameNumber end)
+    return ok and frame or nil
+end
+
+local function updateHome(window)
+    if visibleHomes[window] then
+        safeCall(window._refreshHome, homeFps, homePing, homePlayers)
+    end
+    window._homeUpdating = false
+end
+
+local function queueHomeUpdate(window)
+    if window._homeUpdating then return end
+    window._homeUpdating = true
+    task.defer(updateHome, window)
+end
+
+local function sampleHomes()
+    local now, frame = os.clock(), frameNumber()
+    if frame and lastFrame and now > lastSample then
+        homeFps = math.max(0, math.round((frame - lastFrame) / (now - lastSample)))
+    else
+        local ok, dt = pcall(function() return game:GetService("Stats").FrameTime end)
+        homeFps = ok and finite(dt) and dt > 0 and math.round(1 / dt) or nil
+    end
+    lastFrame, lastSample = frame, now
+    homePing = readPingMilliseconds()
+    homePlayers = #Players:GetPlayers() .. "/" .. Players.MaxPlayers
+    homeTimer = task.delay(1, sampleHomes)
+    for window in pairs(visibleHomes) do
+        queueHomeUpdate(window)
     end
 end
 
-function Window:_listen(kind, handler)
-    local handlers = self._inputListeners[kind]
-    table.insert(handlers, handler)
-    -- Sample performance only while the dashboard is visible.
-    if kind == "Render" then
-        self:_syncRenderConnection()
+function Window:_syncHome()
+    local active = not self._destroyed and self.Open and not self.Minimized
+        and self._refreshHome and self.CurrentTab == self.Home and self.Home._page.Visible
+        and self.Root.Visible and self.Gui.Enabled
+    if active and not visibleHomes[self] then
+        visibleHomes[self] = true
+        if homeTimer then
+            queueHomeUpdate(self)
+        else
+            sampleHomes()
+        end
+    elseif not active and visibleHomes[self] then
+        visibleHomes[self] = nil
+        if not next(visibleHomes) then
+            task.cancel(homeTimer)
+            homeTimer, lastFrame, lastSample = nil, nil, nil
+        end
     end
-    return function()
-        removeItem(handlers, handler)
+end
+
+-- Only the active drag listens for pointer movement. A second finger cannot
+-- move or release the control held by the first one.
+function Window:_startDrag(press, move, finish)
+    if self._destroyed or self._stopDrag or not isPress(press) then return nil end
+    local touch = press.UserInputType == Enum.UserInputType.Touch
+    local changed, ended, lostFocus
+    local function stop(released)
+        if self._stopDrag ~= stop then return end
+        self._stopDrag = nil
+        changed:Disconnect()
+        ended:Disconnect()
+        lostFocus:Disconnect()
+        if finish then finish(released == true) end
     end
+    self._stopDrag = stop
+    changed = UserInputService.InputChanged:Connect(function(input)
+        if not self.Gui.Enabled then stop(false); return end
+        if (touch and input == press) or (not touch and input.UserInputType == Enum.UserInputType.MouseMovement) then
+            move(pointerPosition(input))
+        end
+    end)
+    ended = UserInputService.InputEnded:Connect(function(input)
+        if input == press or (not touch and input.UserInputType == Enum.UserInputType.MouseButton1) then
+            stop(self.Gui.Enabled and input.UserInputState ~= Enum.UserInputState.Cancel)
+        end
+    end)
+    lostFocus = UserInputService.WindowFocusReleased:Connect(stop)
+    return stop
+end
+
+function Window:_cancelInput()
+    if self._stopDrag then self._stopDrag() end
+    if self._stopCapture then self._stopCapture() end
 end
 
 function Window:_fitToScreen()
@@ -3296,26 +3300,12 @@ function Library.Window(opts)
         Keybind = opts.Keybind or Enum.KeyCode.RightControl,
         _connections = {},
         _destroyHooks = {},
-        _inputListeners = { Began = {}, Changed = {}, Ended = {}, Render = {} },
         _searchIndex = {},
         _destroyed = false,
         Title = opts.Title or "igkii",
         _userScale = 1,
         _fitScale = 1,
     }, Window)
-
-    local function dispatch(kind)
-        return function(...)
-            if self._destroyed then return end
-            if kind == "Began" and self._keyCapture and self._keyCapture(...) then return end
-            for _, handler in ipairs(self._inputListeners[kind]) do
-                handler(...)
-            end
-        end
-    end
-    table.insert(self._connections, UserInputService.InputBegan:Connect(dispatch("Began")))
-    table.insert(self._connections, UserInputService.InputChanged:Connect(dispatch("Changed")))
-    table.insert(self._connections, UserInputService.InputEnded:Connect(dispatch("Ended")))
 
     local gui = create("ScreenGui", {
         Name = opts.Name or "igkiiUI",
@@ -3551,19 +3541,6 @@ function Library.Window(opts)
     end)
 
     self:_buildSearch(content)
-    -- Search access.
-    self:_listen("Began", function(input, processed)
-        if processed or not self.Open or input.UserInputType ~= Enum.UserInputType.Keyboard then
-            return
-        end
-        local commandHeld = UserInputService:IsKeyDown(Enum.KeyCode.LeftControl)
-            or UserInputService:IsKeyDown(Enum.KeyCode.RightControl)
-            or UserInputService:IsKeyDown(Enum.KeyCode.LeftMeta)
-            or UserInputService:IsKeyDown(Enum.KeyCode.RightMeta)
-        if input.KeyCode == Enum.KeyCode.F and commandHeld and self.SearchBox then
-            self.SearchBox:CaptureFocus()
-        end
-    end)
 
     local notifyHolder = create("Frame", {
         Name = "Notifications",
@@ -3583,26 +3560,7 @@ function Library.Window(opts)
     self._notifyOrder = 0
     self._toasts = {}
 
-    self:_enableDrag()
-
-    table.insert(self._connections, UserInputService.InputBegan:Connect(function(input, processed)
-        if processed or input.UserInputType ~= Enum.UserInputType.Keyboard or input.KeyCode ~= self.Keybind then
-            return
-        end
-        task.defer(function()
-            local consumed = self._consumedKey == input.KeyCode and os.clock() - (self._consumedAt or 0) < 0.2
-            self._consumedKey = nil
-            if not consumed and not self._destroyed then
-                if self.Minimized then
-                    self:Restore()
-                elseif self.Open then
-                    self:Minimize()
-                else
-                    self:Toggle(true)
-                end
-            end
-        end)
-    end))
+    self:_connectInput()
 
     gui.Parent = mountParent()
     self:_fitToScreen()
@@ -3658,9 +3616,17 @@ function Library.Window(opts)
     return self
 end
 
--- Window dragging, excluding interactive controls.
-function Window:_enableDrag()
-    local dragging, dragStart, startPos = false, nil, nil
+function Window:_toggleMenu()
+    if self.Minimized then
+        self:Restore()
+    elseif self.Open then
+        self:Minimize()
+    else
+        self:Toggle(true)
+    end
+end
+
+function Window:_connectInput()
     local root, gui = self.Root, self.Gui
     local function overControl(point)
         for _, object in ipairs(gui:GetGuiObjectsAtPosition(point.X, point.Y)) do
@@ -3674,43 +3640,38 @@ function Window:_enableDrag()
         end
         return false
     end
-    self:_listen("Began", function(input)
-        if not self.Open or self.Minimized or not isPress(input) or UserInputService:GetFocusedTextBox() then
+    table.insert(self._connections, UserInputService.InputBegan:Connect(function(input, processed)
+        if self._destroyed then return end
+        if input.UserInputType == Enum.UserInputType.Keyboard then
+            if self._keyCapture and self._keyCapture(input) then return end
+            if processed then return end
+            if input.KeyCode == Enum.KeyCode.F and self.Open and not self.Minimized and gui.Enabled
+                and (UserInputService:IsKeyDown(Enum.KeyCode.LeftControl)
+                    or UserInputService:IsKeyDown(Enum.KeyCode.RightControl)
+                    or UserInputService:IsKeyDown(Enum.KeyCode.LeftMeta)
+                    or UserInputService:IsKeyDown(Enum.KeyCode.RightMeta)) then
+                self.SearchBox:CaptureFocus()
+            elseif input.KeyCode == self.Keybind then
+                self:_toggleMenu()
+            end
             return
         end
-        if self._dropdown or self._dialog then
-            return
-        end
-        local point = pointerPosition()
-        if not pointInside(point, root) or overControl(point) then
-            return
-        end
-        dragging = true
-        dragStart = point
-        local abs = root.AbsolutePosition - gui.AbsolutePosition
-        local scale = self.Scale.Scale
+        if not self.Open or self.Minimized or not gui.Enabled or not root.Visible or not isPress(input)
+            or self._stopDrag or self._dropdown or self._dialog or UserInputService:GetFocusedTextBox() then return end
+        local point = pointerPosition(input)
+        if not pointInside(point, root) or overControl(point) then return end
+        local startPos = root.AbsolutePosition - gui.AbsolutePosition
         root.AnchorPoint = Vector2.zero
-        root.Position = UDim2.fromOffset(abs.X, abs.Y)
-        startPos = abs
-        self._dragScale = scale
-    end)
-    self:_listen("Changed", function(input)
-        if not dragging or not isMove(input) then
-            return
-        end
-        local delta = pointerPosition() - dragStart
-        local view = gui.AbsoluteSize
-        local size = root.AbsoluteSize
-        root.Position = UDim2.fromOffset(
-            math.clamp(startPos.X + delta.X, 0, math.max(view.X - size.X, 0)),
-            math.clamp(startPos.Y + delta.Y, 0, math.max(view.Y - size.Y, 0))
-        )
-    end)
-    self:_listen("Ended", function(input)
-        if isPress(input) then
-            dragging = false
-        end
-    end)
+        root.Position = UDim2.fromOffset(startPos.X, startPos.Y)
+        self:_startDrag(input, function(position)
+            local delta = position - point
+            local view, size = gui.AbsoluteSize, root.AbsoluteSize
+            root.Position = UDim2.fromOffset(
+                math.clamp(startPos.X + delta.X, 0, math.max(view.X - size.X, 0)),
+                math.clamp(startPos.Y + delta.Y, 0, math.max(view.Y - size.Y, 0))
+            )
+        end)
+    end))
 end
 
 -- Sidebar profile card.
@@ -4233,7 +4194,7 @@ function Window:SelectTab(tab)
     if self._destroyed or self.CurrentTab == tab then
         return
     end
-    if self._stopCapture then self._stopCapture() end
+    self:_cancelInput()
     local previous = self.CurrentTab
     if self._resetSearch then
         self._resetSearch()
@@ -4266,8 +4227,6 @@ function Window:SelectTab(tab)
         end)
     end
 
-    self:_syncRenderConnection()
-
     tween(tab._button, { BackgroundTransparency = 1 }, 0.2)
     tween(tab._label, { TextColor3 = Theme.Accent }, 0.3)
     if tab._icon then
@@ -4280,6 +4239,7 @@ function Window:SelectTab(tab)
     page.Visible = true
     page.Parent = self._inLayer
     self._inPage = page
+    self:_syncHome()
     fadeSlideIn(self._inLayer)
     task.delay(0.32, function()
         if not self._destroyed and self._transitionGeneration == generation then
@@ -4651,7 +4611,7 @@ function Window:Toggle(open)
         return
     end
     self.Open = open == true
-    if not self.Open and self._stopCapture then self._stopCapture() end
+    if not self.Open then self:_cancelInput() end
     self._hideToken = (self._hideToken or 0) + 1
     self:_hideTooltip()
     local root = self.Root
@@ -4666,12 +4626,12 @@ function Window:Toggle(open)
         tween(self.Shadow, { ImageTransparency = 1 }, 0.2)
         local token = self._hideToken
         task.delay(0.2, function()
-            if token == self._hideToken and (not self.Open or self.Minimized) then
+            if not self._destroyed and token == self._hideToken and (not self.Open or self.Minimized) then
                 root.Visible = false
             end
         end)
     end
-    self:_syncRenderConnection()
+    self:_syncHome()
     self:_refreshToggleButton()
 end
 
@@ -4790,22 +4750,18 @@ function Window:_buildIsland()
         end
     end)
 
-    local function pointerForInput(input)
-        if input and input.UserInputType == Enum.UserInputType.Touch then
-            return Vector2.new(input.Position.X, input.Position.Y) + pointerShift
-        end
-        return pointerPosition()
-    end
-
-    local dragging, dragged = false, false
-    local dragPointer, dragOrigin
+    local dragged = false
     local function beginIslandDrag(input)
-        if not isPress(input) then
-            return
-        end
-        dragging, dragged = true, false
-        dragPointer = pointerForInput(input)
-        dragOrigin = island.AbsolutePosition - self.Gui.AbsolutePosition
+        if not isPress(input) or self._stopDrag then return end
+        dragged = false
+        local start = pointerPosition(input)
+        local origin = island.AbsolutePosition - self.Gui.AbsolutePosition
+        self:_startDrag(input, function(point)
+            local delta = point - start
+            if delta.Magnitude <= 4 then return end
+            dragged = true
+            self:_setIslandPosition(origin + delta)
+        end)
     end
     restoreButton.InputBegan:Connect(beginIslandDrag)
     moveHandle.InputBegan:Connect(beginIslandDrag)
@@ -4814,24 +4770,6 @@ function Window:_buildIsland()
             self:Restore()
         end
     end)
-    self:_listen("Changed", function(input)
-        if not dragging or not isMove(input) then
-            return
-        end
-        local point = pointerForInput(input)
-        local delta = point - dragPointer
-        if delta.Magnitude <= 4 then
-            return
-        end
-        dragged = true
-        self:_setIslandPosition(dragOrigin + delta)
-    end)
-    self:_listen("Ended", function(input)
-        if dragging and isPress(input) then
-            dragging = false
-        end
-    end)
-
     self.Island = island
 end
 
@@ -4864,6 +4802,7 @@ function Window:Restore()
     if not self.Minimized then
         return
     end
+    self:_cancelInput()
     self.Minimized = false
     self.Island.Visible = false
     self:Toggle(true)
@@ -4889,45 +4828,25 @@ function Window:_createToggleButton()
     stroke(button, Theme.Stroke)
     self._logoMark(button, 24, UDim2.new(0.5, -12, 0.5, 0))
     self.ToggleButton = button
-    local dragging, moved, grab = false, false, Vector2.zero
+    button:SetAttribute("NoDrag", true)
     button.InputBegan:Connect(function(input)
-        if isPress(input) then
-            dragging, moved = true, false
-            grab = pointerPosition() - button.AbsolutePosition
-        end
-    end)
-    self:_listen("Changed", function(input)
-        if not dragging or not isMove(input) then
-            return
-        end
-        local point = pointerPosition() - grab - self.Gui.AbsolutePosition
-        if (point - (button.AbsolutePosition - self.Gui.AbsolutePosition)).Magnitude > 3 then
+        if not isPress(input) or self._stopDrag then return end
+        local start, moved = pointerPosition(input), false
+        local origin = button.AbsolutePosition - self.Gui.AbsolutePosition
+        self:_startDrag(input, function(point)
+            local delta = point - start
+            if not moved and delta.Magnitude <= 3 then return end
             moved = true
-        end
-        if moved then
             button.AnchorPoint = Vector2.zero
             button.Position = UDim2.fromOffset(
-                math.clamp(point.X, 0, math.max(self.Gui.AbsoluteSize.X - size, 0)),
-                math.clamp(point.Y, 0, math.max(self.Gui.AbsoluteSize.Y - size, 0))
+                math.clamp(origin.X + delta.X, 0, math.max(self.Gui.AbsoluteSize.X - size, 0)),
+                math.clamp(origin.Y + delta.Y, 0, math.max(self.Gui.AbsoluteSize.Y - size, 0))
             )
-        end
-    end)
-    self:_listen("Ended", function(input)
-        if not dragging or not isPress(input) then
-            return
-        end
-        dragging = false
-        if moved then
-            return
-        end
-        ripple(button)
-        if not self.Open then
-            self:Toggle(true)
-        elseif self.Minimized then
-            self:Restore()
-        else
-            self:Minimize()
-        end
+        end, function(released)
+            if not released or moved then return end
+            ripple(button)
+            self:_toggleMenu()
+        end)
     end)
 end
 
@@ -4944,7 +4863,7 @@ function Window:PlayIntro()
     self._introDone = true
     local root = self.Root
     root.Visible = true
-    self:_syncRenderConnection()
+    self:_syncHome()
     self.Scale.Scale = self._fitScale * self._userScale * 0.9
     root.Position = UDim2.new(0.5, 0, 0.5, 24)
     self.Shadow.ImageTransparency = 1
@@ -5000,16 +4919,16 @@ function Window:Destroy()
         return
     end
     self._destroyed = true
-    if self._stopCapture then self._stopCapture() end
+    self:_cancelInput()
+    self:_syncHome()
+    self._refreshHome = nil
     for index = #self._destroyHooks, 1, -1 do
         safeCall(self._destroyHooks[index])
     end
     table.clear(self._destroyHooks)
-    self:_syncRenderConnection()
     for element in pairs(self._elements) do
         element:Destroy()
     end
-    for _, handlers in pairs(self._inputListeners) do table.clear(handlers) end
     table.clear(self._searchIndex)
     table.clear(self._toasts)
     for _, connection in ipairs(self._connections) do
@@ -5184,7 +5103,7 @@ local function homeGraph(parent, order, title, ceiling)
         Parent = track,
     })
     local COUNT = 24
-    local bars, samples = {}, {}
+    local bars, samples = table.create(COUNT), table.create(COUNT, 0)
     for index = 1, COUNT do
         local bar = create("Frame", {
             Size = UDim2.new(1 / COUNT, -2, 0, 2),
@@ -5196,25 +5115,32 @@ local function homeGraph(parent, order, title, ceiling)
         corner(bar, UDim.new(0, 2))
         bars[index] = bar
     end
+    -- Rotate the oldest bar to the right; resize history only when the scale changes.
+    local cursor, total, top = 0, 0, ceiling
+    local function sizeFor(sample)
+        return UDim2.new(1 / COUNT, -2, math.max(sample / top, 0.08), 0)
+    end
     local function push(sample, color)
-        table.insert(samples, sample)
-        if #samples > COUNT then
-            table.remove(samples, 1)
+        if cursor > 0 then
+            tween(bars[cursor], { BackgroundColor3 = Theme.Muted, BackgroundTransparency = 0.6 }, 0)
         end
-        local top = ceiling or 1
-        for _, s in ipairs(samples) do
-            top = math.max(top, s)
+        cursor = cursor % COUNT + 1
+        total += 1
+        local previous = samples[cursor]
+        samples[cursor] = sample
+        if sample > top or (previous == top and previous > ceiling and sample < top) then
+            local nextTop = math.max(ceiling, table.unpack(samples))
+            if top ~= nextTop then
+                top = nextTop
+                for index = 1, math.min(total, COUNT) do
+                    if index ~= cursor then bars[index].Size = sizeFor(samples[index]) end
+                end
+            end
         end
-        local offset = COUNT - #samples
-        for index, bar in ipairs(bars) do
-            local s = samples[index - offset]
-            local latest = index == COUNT
-            tween(bar, {
-                Size = UDim2.new(1 / COUNT, -2, s and math.max(s / top, 0.08) or 0, s and 0 or 2),
-                BackgroundColor3 = (latest and color) or (s and Theme.Muted or Theme.Surface3),
-                BackgroundTransparency = latest and 0 or (s and 0.6 or 0),
-            }, 0.35, Enum.EasingStyle.Quint)
-        end
+        local bar = bars[cursor]
+        bar.LayoutOrder = COUNT + total
+        bar.Size = UDim2.new(1 / COUNT, -2, 0, 2)
+        tween(bar, { Size = sizeFor(sample), BackgroundColor3 = color, BackgroundTransparency = 0 }, 0.35, Enum.EasingStyle.Quint)
     end
     return value, push
 end
@@ -5345,6 +5271,7 @@ end
 
 -- BuildHome input: feature getters, figures, and optional banner info.
 function Window:BuildHome(features, figures, info)
+    if self.Home then return self.Home end
     local tab = self:Tab({
         Name = "Home",
         Icon = "house",
@@ -5608,29 +5535,23 @@ function Window:BuildHome(features, figures, info)
     split:GetPropertyChangedSignal("AbsoluteSize"):Connect(fitSplit)
     task.defer(fitSplit)
 
-    -- Live refresh
-    local releaseMetrics = acquirePerformanceMetrics()
-    self:OnDestroy(releaseMetrics)
     local started = os.clock()
-    local function refresh()
-        local fps, ping = getPerformanceMetrics()
-        fps = fps or 0
-        fpsValue.Text = tostring(fps)
-        local fpsColor = Library._healthColor(fps, 50, 30)
-        tween(fpsValue, { TextColor3 = fpsColor }, 0.3)
-        fpsPush(fps, fpsColor)
-        ping = ping or 0
-        pingValue.Text = ping .. "ms"
-        local pingColor = Library._healthColor(ping, 90, 180, true)
-        tween(pingValue, { TextColor3 = pingColor }, 0.3)
-        pingPush(ping, pingColor)
-        playersValue.Text = #Players:GetPlayers() .. "/" .. Players.MaxPlayers
+    local function updateMetric(labelObject, push, sample, color, suffix)
+        local text = sample and (tostring(sample) .. suffix) or "—"
+        if labelObject.Text ~= text then labelObject.Text = text end
+        if labelObject.TextColor3 ~= color then tween(labelObject, { TextColor3 = color }, 0.3) end
+        if sample then push(sample, color) end
+    end
+    self._refreshHome = function(fps, ping, players)
+        updateMetric(fpsValue, fpsPush, fps, Library._healthColor(fps, 50, 30), "")
+        updateMetric(pingValue, pingPush, ping, Library._healthColor(ping, 90, 180, true), "ms")
+        playersValue.Text = players
         sessionValue.Text = formatDuration(os.clock() - started)
         for _, extra in ipairs(extraValues) do
             local good, text = pcall(extra.Get)
             extra.Value.Text = good and tostring(text) or "-"
         end
-        local count = #Players:GetPlayers() .. "/" .. Players.MaxPlayers .. " players"
+        local count = players .. " players"
         detail.Text = owner and ("by " .. owner .. "  ·  " .. count) or count
         for _, entry in ipairs(featureStates) do
             local good, on = pcall(entry.Get)
@@ -5642,15 +5563,13 @@ function Window:BuildHome(features, figures, info)
             end
         end
     end
-    refresh()
-    task.spawn(function()
-        while not self._destroyed do
-            task.wait(1)
-            if not self._destroyed and self.Open and self.Root.Visible and self.CurrentTab == tab then
-                refresh()
-            end
-        end
-    end)
+    local function sync()
+        self:_syncHome()
+    end
+    table.insert(self._connections, self.Gui:GetPropertyChangedSignal("Enabled"):Connect(sync))
+    table.insert(self._connections, self.Root:GetPropertyChangedSignal("Visible"):Connect(sync))
+    table.insert(self._connections, tab._page:GetPropertyChangedSignal("Visible"):Connect(sync))
+    sync()
     return tab
 end
 
@@ -5688,20 +5607,11 @@ type ValueControl<T> = {
     Set: (self: ValueControl<T>, value: T, silent: boolean?) -> (boolean?, string?),
 }
 
-type GraphicsSnapshot = {
-    quality: Enum.QualityLevel?,
-    Decoration: boolean?,
-    WaterWaveSize: number?,
-    WaterWaveSpeed: number?,
-    WaterReflectance: number?,
-}
-
 type MiscSnapshot = {
     health: { humanoid: Humanoid, max: number }?,
     walkSpeed: number?,
     platformStand: boolean?,
     humanoidName: string?,
-    lowGraphics: GraphicsSnapshot?,
     fpsCap: number?,
 }
 
@@ -6122,11 +6032,7 @@ function Window:_buildMisc(opts)
         end)
     end
 
-    -- Visual and performance helpers
-    local function service(name)
-        return game:GetService(name)
-    end
-
+    -- Visual options
     local function setProperty(object, property, value)
         pcall(function()
             object[property] = value
@@ -6134,11 +6040,11 @@ function Window:_buildMisc(opts)
     end
 
     -- Track original property values and restore them when disabled.
-    local function pinProperties(key, getObject, values)
+    local function pinLighting(key, values)
         local original
         return function()
             clearBag(key)
-            local object = getObject()
+            local object = game:GetService("Lighting")
             if active[key] and object then
                 if not original then
                     original = {}
@@ -6175,325 +6081,13 @@ function Window:_buildMisc(opts)
         end
     end
 
-    -- Apply to existing and newly added instances; retain undo handlers.
-    local function trackInstances(key, getRoots, classes, apply, undo)
-        local originals = setmetatable({}, weakKeys)
-        local generation = 0
-        local function keep(instance, property, value)
-            hold(key, instance:GetPropertyChangedSignal(property):Connect(function()
-                if originals[instance] ~= nil and instance[property] ~= value then
-                    instance[property] = value
-                end
-            end))
-        end
-        local function handle(instance)
-            if originals[instance] ~= nil then
-                return
-            end
-            for _, class in ipairs(classes) do
-                if instance:IsA(class) then
-                    local ok, original = pcall(apply, instance, keep)
-                    if ok then
-                        originals[instance] = original or true
-                    end
-                    return
-                end
-            end
-        end
-        return function(on)
-            generation += 1
-            local mine = generation
-            clearBag(key)
-            if on then
-                local roots = getRoots()
-                for _, root in ipairs(roots) do
-                    hold(key, root.DescendantAdded:Connect(handle))
-                end
-                task.spawn(function()
-                    local count = 0
-                    for _, root in ipairs(roots) do
-                        for _, instance in ipairs(root:GetDescendants()) do
-                            if mine ~= generation then
-                                return
-                            end
-                            handle(instance)
-                            count += 1
-                            if count % 3000 == 0 then
-                                task.wait()
-                            end
-                        end
-                    end
-                end)
-            else
-                for instance, original in pairs(originals) do
-                    pcall(undo, instance, original)
-                    originals[instance] = nil
-                end
-            end
-        end
-    end
-
-    local function lighting()
-        return service("Lighting")
-    end
-
-    local function lightingRoots()
-        local roots = { lighting() }
-        if Workspace.CurrentCamera then
-            table.insert(roots, Workspace.CurrentCamera)
-        end
-        return roots
-    end
-
-    local function workspaceRoots()
-        return { Workspace }
-    end
-
-    -- Visual options
-    appliers.FullBright = pinProperties("FullBright", lighting, {
+    appliers.FullBright = pinLighting("FullBright", {
         Brightness = 2,
         ClockTime = 14,
         Ambient = Color3.fromRGB(178, 178, 178),
         OutdoorAmbient = Color3.fromRGB(178, 178, 178),
     })
-    appliers.NoFog = pinProperties("NoFog", lighting, { FogStart = 0, FogEnd = 1e9 })
-
-    local blurTracker = trackInstances("RemoveBlur", lightingRoots, { "BlurEffect", "DepthOfFieldEffect" }, function(instance, keep)
-        local original = { enabled = instance.Enabled }
-        instance.Enabled = false
-        keep(instance, "Enabled", false)
-        return original
-    end, function(instance, original)
-        instance.Enabled = original.enabled
-    end)
-    appliers.RemoveBlur = function()
-        blurTracker(active.RemoveBlur == true)
-    end
-
-    local bloomTracker = trackInstances("DisableBloom", lightingRoots, { "BloomEffect" }, function(instance, keep)
-        local original = { enabled = instance.Enabled }
-        instance.Enabled = false
-        keep(instance, "Enabled", false)
-        return original
-    end, function(instance, original)
-        instance.Enabled = original.enabled
-    end)
-    appliers.DisableBloom = function()
-        bloomTracker(active.DisableBloom == true)
-    end
-
-    local atmosphereTracker = trackInstances("DisableAtmosphere", lightingRoots, { "Atmosphere" }, function(instance, keep)
-        local original = { density = instance.Density, haze = instance.Haze, glare = instance.Glare }
-        instance.Density = 0
-        instance.Haze = 0
-        instance.Glare = 0
-        keep(instance, "Density", 0)
-        keep(instance, "Haze", 0)
-        keep(instance, "Glare", 0)
-        return original
-    end, function(instance, original)
-        instance.Density = original.density
-        instance.Haze = original.haze
-        instance.Glare = original.glare
-    end)
-    appliers.DisableAtmosphere = function()
-        atmosphereTracker(active.DisableAtmosphere == true)
-    end
-
-    -- Best-effort camera adjustment; game-specific camera systems may differ.
-    appliers.NoCameraShake = function()
-        clearBag("noshake")
-        local step = "igkiiNoCameraShake"
-        pcall(function()
-            RunService:UnbindFromRenderStep(step)
-        end)
-        if not active.NoCameraShake then
-            return
-        end
-        RunService:BindToRenderStep(step, Enum.RenderPriority.Camera.Value + 1, function()
-            local hum = humanoid()
-            if hum and hum.CameraOffset ~= Vector3.zero then
-                hum.CameraOffset = Vector3.zero
-            end
-            local cam = Workspace.CurrentCamera
-            if cam then
-                local position, look = cam.CFrame.Position, cam.CFrame.LookVector
-                if math.abs(look.Y) < 0.999 then
-                    cam.CFrame = CFrame.lookAt(position, position + look)
-                end
-            end
-        end)
-        hold("noshake", function()
-            pcall(function()
-                RunService:UnbindFromRenderStep(step)
-            end)
-        end)
-    end
-
-    -- Performance options
-    local statsLabel, statsHolder
-    local function refreshStats()
-        clearBag("stats")
-        if not active.FpsCounter and not active.PingDisplay then
-            return
-        end
-        local gui = Instance.new("ScreenGui")
-        gui.Name = "igkiiStats"
-        gui.ResetOnSpawn = false
-        gui.IgnoreGuiInset = true
-        gui.DisplayOrder = 998
-        statsHolder = Instance.new("Frame")
-        statsHolder.Position = UDim2.fromOffset(12, 64)
-        statsHolder.Size = UDim2.fromOffset(112, 30)
-        statsHolder.BackgroundColor3 = Color3.fromRGB(10, 12, 10)
-        statsHolder.BackgroundTransparency = 0.25
-        statsHolder.BorderSizePixel = 0
-        statsHolder.Parent = gui
-        local holderCorner = Instance.new("UICorner")
-        holderCorner.CornerRadius = UDim.new(0, 8)
-        holderCorner.Parent = statsHolder
-        statsLabel = Instance.new("TextLabel")
-        statsLabel.Size = UDim2.fromScale(1, 1)
-        statsLabel.BackgroundTransparency = 1
-        statsLabel.Font = Enum.Font.GothamMedium
-        statsLabel.TextSize = 14
-        statsLabel.TextColor3 = Theme.Accent
-        statsLabel.Text = ""
-        statsLabel.Parent = statsHolder
-        local parent = (window.Gui and window.Gui.Parent) or player:FindFirstChildOfClass("PlayerGui")
-        gui.Parent = parent
-        hold("stats", gui)
-
-        local label, holder = statsLabel, statsHolder
-        hold("stats", acquirePerformanceMetrics())
-        local refreshElapsed = 0
-        hold("stats", RunService.Heartbeat:Connect(function(dt)
-            refreshElapsed += dt
-            if refreshElapsed < 0.25 then
-                return
-            end
-            refreshElapsed = 0
-            local fps, ping = getPerformanceMetrics()
-            local lines = {}
-            if active.FpsCounter then
-                table.insert(lines, "FPS  " .. tostring(fps or 0))
-            end
-            if active.PingDisplay then
-                table.insert(lines, "Ping  " .. (ping and (tostring(ping) .. " ms") or "--"))
-            end
-            label.Text = table.concat(lines, "\n")
-            holder.Size = UDim2.fromOffset(112, #lines * 18 + 12)
-        end))
-    end
-    appliers.FpsCounter = refreshStats
-    appliers.PingDisplay = refreshStats
-
-    local TERRAIN_PROPERTIES = { "Decoration", "WaterWaveSize", "WaterWaveSpeed", "WaterReflectance" }
-    appliers.LowGraphics = function()
-        local terrain = Workspace:FindFirstChildOfClass("Terrain")
-        if active.LowGraphics then
-            if not saved.lowGraphics then
-                local original: GraphicsSnapshot = {}
-                pcall(function()
-                    original.quality = settings().Rendering.QualityLevel
-                end)
-                if terrain then
-                    for _, property in ipairs(TERRAIN_PROPERTIES) do
-                        pcall(function()
-                            original[property] = terrain[property]
-                        end)
-                    end
-                end
-                saved.lowGraphics = original
-            end
-            pcall(function()
-                settings().Rendering.QualityLevel = Enum.QualityLevel.Level01
-            end)
-            if terrain then
-                setProperty(terrain, "Decoration", false)
-                setProperty(terrain, "WaterWaveSize", 0)
-                setProperty(terrain, "WaterWaveSpeed", 0)
-                setProperty(terrain, "WaterReflectance", 0)
-            end
-        elseif saved.lowGraphics then
-            local original = saved.lowGraphics
-            saved.lowGraphics = nil
-            if original.quality ~= nil then
-                pcall(function()
-                    settings().Rendering.QualityLevel = original.quality
-                end)
-            end
-            if terrain then
-                for _, property in ipairs(TERRAIN_PROPERTIES) do
-                    if original[property] ~= nil then
-                        setProperty(terrain, property, original[property])
-                    end
-                end
-            end
-        end
-    end
-
-    appliers.DisableShadows = pinProperties("DisableShadows", lighting, { GlobalShadows = false })
-
-    local particleTracker = trackInstances("ReduceParticles", workspaceRoots, { "ParticleEmitter", "Fire", "Smoke", "Sparkles", "Trail" }, function(instance)
-        if instance:IsA("ParticleEmitter") then
-            local rate = instance.Rate
-            instance.Rate = rate * 0.25
-            return { rate = rate }
-        end
-        local enabled = instance.Enabled
-        instance.Enabled = false
-        return { enabled = enabled }
-    end, function(instance, original)
-        if original.rate then
-            instance.Rate = original.rate
-        else
-            instance.Enabled = original.enabled
-        end
-    end)
-    appliers.ReduceParticles = function()
-        particleTracker(active.ReduceParticles == true)
-    end
-
-    local textureTracker = trackInstances("HideTextures", workspaceRoots, { "BasePart", "Decal", "SurfaceAppearance" }, function(instance)
-        if instance:IsA("BasePart") then
-            local original = { material = instance.Material, reflectance = instance.Reflectance }
-            instance.Material = Enum.Material.SmoothPlastic
-            instance.Reflectance = 0
-            if instance:IsA("MeshPart") then
-                local ok, id = pcall(function()
-                    return instance.TextureID
-                end)
-                if ok and id ~= "" then
-                    original.texture = id
-                    setProperty(instance, "TextureID", "")
-                end
-            end
-            return original
-        elseif instance:IsA("SurfaceAppearance") then
-            local original = { parent = instance.Parent, instance = instance }
-            instance.Parent = nil
-            return original
-        end
-        local original = { transparency = instance.Transparency }
-        instance.Transparency = 1
-        return original
-    end, function(instance, original)
-        if original.material then
-            instance.Material = original.material
-            instance.Reflectance = original.reflectance
-            if original.texture then
-                setProperty(instance, "TextureID", original.texture)
-            end
-        elseif original.parent then
-            instance.Parent = original.parent
-        else
-            instance.Transparency = original.transparency
-        end
-    end)
-    appliers.HideTextures = function()
-        textureTracker(active.HideTextures == true)
-    end
+    appliers.NoFog = pinLighting("NoFog", { FogStart = 0, FogEnd = 1e9 })
 
     -- Set the client FPS cap when the executor exposes setfpscap.
     appliers.UncappedFps = function()
@@ -6525,9 +6119,6 @@ function Window:_buildMisc(opts)
         if not active.AutoRejoin then
             return
         end
-        local CoreGui = service("CoreGui")
-        local GuiService = service("GuiService")
-        local TeleportService = service("TeleportService")
         local env = (getgenv and getgenv()) or _G
         local synApi = env.syn
         local queue = queue_on_teleport or queueonteleport or (type(synApi) == "table" and synApi.queue_on_teleport)
@@ -6582,8 +6173,8 @@ function Window:_buildMisc(opts)
                 end
             end
         end)
-        hold("rejoin", GuiService.ErrorMessageChanged:Connect(function()
-            if (GuiService:GetErrorMessage() or "") ~= "" then
+        hold("rejoin", GuiService.UiMessageChanged:Connect(function(kind, message)
+            if kind == Enum.UiMessageType.UiMessageError and message ~= "" then
                 rejoin()
             end
         end))
@@ -6616,26 +6207,12 @@ function Window:_buildMisc(opts)
         })
     end
 
-    -- Layout: character and utility controls on the left; display controls on the right.
+    -- Keep the two columns balanced.
     local unload
 
     local character = tab:Groupbox({ Name = "Character", Side = "Left" })
-    toggles.GodMode = character:Toggle({
-        Name = "God Mode",
-        Desc = "Keeps your health full (client side)",
-        Flag = "Misc.GodMode",
-        Callback = function(value)
-            setActive("GodMode", value)
-        end,
-    })
-    toggles.Speed = character:Toggle({
-        Name = "Movement Speed",
-        Desc = "Run faster than normal",
-        Flag = "Misc.Speed",
-        Callback = function(value)
-            setActive("Speed", value)
-        end,
-    })
+    featureToggle(character, "GodMode", "God Mode", "Keeps your health full (client side)")
+    featureToggle(character, "Speed", "Movement Speed", "Run faster than normal")
     controls.SpeedSlider = character:Slider({
         Name = "Speed",
         Min = 16,
@@ -6649,22 +6226,8 @@ function Window:_buildMisc(opts)
             end
         end,
     })
-    toggles.InfiniteJump = character:Toggle({
-        Name = "Infinite Jump",
-        Desc = "Jump again in mid-air",
-        Flag = "Misc.InfiniteJump",
-        Callback = function(value)
-            setActive("InfiniteJump", value)
-        end,
-    })
-    toggles.Fly = character:Toggle({
-        Name = "Fly",
-        Desc = "Space up, Ctrl or Q down",
-        Flag = "Misc.Fly",
-        Callback = function(value)
-            setActive("Fly", value)
-        end,
-    })
+    featureToggle(character, "InfiniteJump", "Infinite Jump", "Jump again in mid-air")
+    featureToggle(character, "Fly", "Fly", "Space up, Ctrl or Q down")
     controls.FlySlider = character:Slider({
         Name = "Fly Speed",
         Min = 10,
@@ -6673,24 +6236,10 @@ function Window:_buildMisc(opts)
         Default = 60,
         Flag = "Misc.FlySpeed",
     })
-    toggles.NoClip = character:Toggle({
-        Name = "No Clip",
-        Desc = "Walk through walls",
-        Flag = "Misc.NoClip",
-        Callback = function(value)
-            setActive("NoClip", value)
-        end,
-    })
+    featureToggle(character, "NoClip", "No Clip", "Walk through walls")
 
-    local utility = tab:Groupbox({ Name = "Utility", Side = "Left" })
-    toggles.HideUsername = utility:Toggle({
-        Name = "Hide Username",
-        Desc = "Replaces it everywhere on screen",
-        Flag = "Misc.HideUsername",
-        Callback = function(value)
-            setActive("HideUsername", value)
-        end,
-    })
+    local utility = tab:Groupbox({ Name = "Utility", Side = "Right" })
+    featureToggle(utility, "HideUsername", "Hide Username", "Replaces it everywhere on screen")
     controls.FakeName = utility:Input({
         Name = "Fake Name",
         Placeholder = "Type any name...",
@@ -6716,45 +6265,6 @@ function Window:_buildMisc(opts)
     local visual = tab:Groupbox({ Name = "Visual", Side = "Right" })
     featureToggle(visual, "FullBright", "Full Bright", "Brightens dark areas at any time")
     featureToggle(visual, "NoFog", "No Fog", "A clear view across the map")
-    featureToggle(visual, "RemoveBlur", "Remove Blur", "Keeps the screen sharp")
-    featureToggle(visual, "DisableBloom", "Disable Bloom", "Removes glow on bright objects")
-    featureToggle(visual, "DisableAtmosphere", "Disable Atmosphere", "A cleaner, less hazy view")
-    featureToggle(visual, "NoCameraShake", "Disable Camera Shake", "A steadier camera (best effort)")
-    featureToggle(visual, "FpsCounter", "FPS Counter", "Shows frames per second")
-    featureToggle(visual, "PingDisplay", "Ping Display", "Shows latency in ms")
-
-    local performance = tab:Groupbox({ Name = "Performance", Side = "Right" })
-    featureToggle(performance, "LowGraphics", "Low Graphics", "Lowers quality and water detail")
-    featureToggle(performance, "DisableShadows", "Disable Shadows", "Less rendering work")
-    featureToggle(performance, "ReduceParticles", "Reduce Particle Effects", "Fewer particles on screen")
-    featureToggle(performance, "HideTextures", "Hide Textures", "Simpler surfaces, less detail")
-
-    -- Potato mode toggles the performance options as a group.
-    local POTATO_FEATURES = { "LowGraphics", "DisableShadows", "ReduceParticles", "HideTextures", "RemoveBlur", "DisableBloom", "DisableAtmosphere" }
-    local potatoTurnedOn = {}
-    toggles.PotatoMode = performance:Toggle({
-        Name = "Potato Graphics Mode",
-        Desc = "Lowest settings, best performance",
-        Flag = "Misc.PotatoMode",
-        Callback = function(value)
-            active.PotatoMode = value == true
-            if value then
-                for _, name in ipairs(POTATO_FEATURES) do
-                    if toggles[name] and not toggles[name]:Get() then
-                        potatoTurnedOn[name] = true
-                        toggles[name]:Set(true)
-                    end
-                end
-            else
-                for name in pairs(potatoTurnedOn) do
-                    potatoTurnedOn[name] = nil
-                    if toggles[name] then
-                        toggles[name]:Set(false)
-                    end
-                end
-            end
-        end,
-    })
 
     -- Reapply character-bound options after respawn.
     local CHARACTER_FEATURES = { "GodMode", "Speed", "Fly", "HideUsername" }
@@ -6775,9 +6285,7 @@ function Window:_buildMisc(opts)
 
     local ORDER = {
         "Fly", "NoClip", "Speed", "GodMode", "InfiniteJump", "HideUsername", "InstantPrompts",
-        "FullBright", "NoFog", "RemoveBlur", "DisableBloom", "DisableAtmosphere", "NoCameraShake",
-        "FpsCounter", "PingDisplay", "LowGraphics", "DisableShadows", "ReduceParticles", "HideTextures",
-        "UncappedFps", "AutoRejoin",
+        "FullBright", "NoFog", "UncappedFps", "AutoRejoin",
     }
     unload = function(final)
         for _, name in ipairs(ORDER) do
@@ -6786,8 +6294,6 @@ function Window:_buildMisc(opts)
                 pcall(appliers[name])
             end
         end
-        active.PotatoMode = false
-        table.clear(potatoTurnedOn)
         for _, toggle in pairs(toggles) do
             if toggle.Get and toggle:Get() then
                 pcall(function()
@@ -7048,7 +6554,7 @@ function Window:_buildSettings(opts)
         Default = math.floor((Library.Roundness or 1) * 10 + 0.5),
         Flag = "Settings.CornerRadius",
         Callback = function(value)
-            Library:SetCornerRadius(value)
+            Library:SetCornerRadius(value, true)
         end,
     })
     interface:Slider({
